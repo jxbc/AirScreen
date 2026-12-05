@@ -11,7 +11,7 @@ And that's how ASR was born — written in Rust :)
 Here's what makes AirScreen stand out:
 
 - **Frame Interpolation** — Optional post-processing techniques make your recordings smoother.
-- **RTX Frame Generation** — Unlock the full potential of your graphics card to achieve smoother video output, with up to 3x better results than traditional frame interpolation. *(Currently in beta testing.)*
+- **Frame Generation (GTX 1650 or better)** — Unlock the full potential of your graphics card to achieve smoother video output, with up to 3x better results than traditional frame interpolation. *(Currently in beta testing.)*
 - **CPU or GPU Capture** — Depending on your hardware workload, one capture method may be more efficient than the other. Test both to find what works best for your setup.
 - **Unified Hotkeys** — No need to assign separate key combinations to start and stop recording. (Looking at you, OBS. If you know, you know.)
 - **Flexible Screen Capture** — Record your entire screen, a specific window, or a selected region. Capture presets are also available.
