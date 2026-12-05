@@ -90,6 +90,7 @@ export component AppWindow inherits Window {
     in property <string> original-file;
     in property <bool> can-smooth;
     in-out property <bool> interpolation-enabled;
+    in-out property <int> smoothing-method;
     in-out property <bool> gpu-capture;
     in-out property <bool> recording-log;
     in property <string> interpolation-target;
@@ -299,7 +300,7 @@ export component AppWindow inherits Window {
                             SectionRow { label: "Video bitrate"; SwagNumberInput { minimum: 1; maximum: 200; value <=> root.video-bitrate; enabled: !root.locked && !root.auto-bitrate; edited(v) => { root.change("bitrate", round(v)); } } Label { text: "Mbps"; } switcher { text: "Auto"; scale: 0.75; checked <=> root.auto-bitrate; enabled: !root.locked; api-help: false; toggled(value) => { root.change("auto-bitrate", value ? 1 : 0); } } }
                             SectionRow { label: "Mouse cursor"; SwagCheckBox { text: "Show"; accessible-label: "Show cursor"; checked <=> root.capture-cursor; enabled: !root.locked; api-help: false; toggled(value) => { root.change("cursor", value ? 1 : 0); } } }
                             SectionRow { label: "Smoothing"; switcher { checked <=> root.interpolation-enabled; scale: 0.75; accessible-label: "Smoothing"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("interpolate", value ? 1 : 0); } } }
-                            if root.interpolation-enabled: SectionRow { label: "Method"; Label { text: "minterpolate (CPU)"; } }
+                            SectionRow { label: "Method"; SwagSelect { options: ["Interpolate", "Nvidia Frame Generation"]; current-index <=> root.smoothing-method; enabled: !root.locked; selected(i) => { root.change("smoothing-method", i); } } }
                             if root.interpolation-enabled: SectionRow { label: "Target frame rate"; Label { text: root.interpolation-target; } }
                         }
                         if root.settings-tab == 1: VerticalLayout {

@@ -657,6 +657,7 @@ fn mux_tracks(
         Some(work),
         None,
         events.map(|tx| (tx, stage, total)),
+        None,
     )
     .map_err(|error| format!("Could not assemble recording: {error}"))?;
     Ok(partial)
@@ -681,7 +682,7 @@ fn validate_video_with_cancel(
     } else {
         cmd.args(["-map", "0:a?"]);
     }
-    let frames = run_progress(cmd.args(["-f", "null", "-"]), None, cancel, None)?;
+    let frames = run_progress(cmd.args(["-f", "null", "-"]), None, cancel, None, None)?;
     if frames == 0 {
         return Err("The video is empty or cannot be decoded".into());
     }
@@ -838,13 +839,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn smooth(clip: Clip) -> Result<Self, String> {
+    pub fn smooth(clip: Clip, method: usize) -> Result<Self, String> {
         let encoder = find_encoder().ok_or("FFmpeg not found")?;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let (tx, events) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let event = match smooth_clip(&encoder, &clip, cancel.clone(), &tx) {
+            let event = match smooth_clip(&encoder, &clip, method, cancel.clone(), &tx) {
                 Ok(path) => Event::Smoothed(path),
                 Err(_) if cancel.load(Ordering::Relaxed) => Event::Cancelled,
                 Err(error) => Event::Failed(format!("{error}. Original: {}", clip.path.display())),
@@ -947,13 +948,32 @@ fn run_progress(
     work: Option<&Path>,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<(&mpsc::Sender<Event>, &'static str, Option<u64>)>,
+    input: Option<FrucInput>,
 ) -> Result<u64, String> {
     let report = progress.map(|(events, stage, total)| (events.clone(), stage, total));
     if let Some((events, stage, total)) = &report {
         let _ = events.send(Event::Progress(*stage, total.map(|_| 0.0)));
     }
+    let mut input = input;
+    let mut decoder = input
+        .as_mut()
+        .map(|input| {
+            input
+                .decoder
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map(Decoder)
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
     cmd.args(["-stats_period", "0.2", "-progress", "pipe:1"])
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = if let Some(work) = work {
@@ -963,6 +983,20 @@ fn run_progress(
     };
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let mut feeder = input.map(|input| {
+        let decoded = decoder.as_mut().unwrap().0.stdout.take().unwrap();
+        let encoded = child.stdin.take().unwrap();
+        let flag = cancel.clone().unwrap_or_default();
+        thread::spawn(move || write_fruc(decoded, encoded, input.size, input.frames, flag))
+    });
+    let decoder_errors = decoder.as_mut().map(|decoder| {
+        let stderr = decoder.0.stderr.take().unwrap();
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut text);
+            text
+        })
+    });
     let reader = thread::spawn(move || {
         let mut frames = 0;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -992,22 +1026,73 @@ fn run_progress(
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
             let _ = child.kill();
+            if let Some(decoder) = &mut decoder {
+                let _ = decoder.0.kill();
+            }
             let _ = child.wait();
             break Err("Processing cancelled".to_string());
+        }
+        if feeder.as_ref().is_some_and(|worker| worker.is_finished()) {
+            let result = feeder
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "Frame generation stopped".to_string())
+                .and_then(|r| r);
+            if let Err(error) = result {
+                let _ = child.kill();
+                if let Some(decoder) = &mut decoder {
+                    let _ = decoder.0.kill();
+                }
+                let _ = child.wait();
+                break Err(error);
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(error) => {
                 let _ = child.kill();
+                if let Some(decoder) = &mut decoder {
+                    let _ = decoder.0.kill();
+                }
                 let _ = child.wait();
                 break Err(error.to_string());
             }
         }
     };
+    if !outcome.as_ref().is_ok_and(|status| status.success()) {
+        if let Some(decoder) = &mut decoder {
+            let _ = decoder.0.kill();
+        }
+    }
+    let fed = feeder
+        .map(|worker| {
+            worker
+                .join()
+                .map_err(|_| "Frame generation stopped".to_string())
+                .and_then(|r| r)
+        })
+        .transpose();
+    let decoded = decoder.as_mut().map(|decoder| decoder.0.wait()).transpose();
+    let decoder_error = decoder_errors
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
     let frames = reader.join().map_err(|_| "Progress reader stopped")?;
     let error = errors.join().map_err(|_| "Error reader stopped")?;
-    if !outcome?.success() {
+    let outcome = outcome?;
+    fed?;
+    if decoded
+        .map_err(|e| e.to_string())?
+        .is_some_and(|status| !status.success())
+    {
+        return Err(if decoder_error.trim().is_empty() {
+            "Could not decode the original video".into()
+        } else {
+            decoder_error.trim().to_owned()
+        });
+    }
+    if !outcome.success() {
         return Err(if error.trim().is_empty() {
             "FFmpeg could not finish processing".into()
         } else {
@@ -1017,9 +1102,56 @@ fn run_progress(
     Ok(frames)
 }
 
+struct FrucInput {
+    decoder: Command,
+    size: (u32, u32),
+    frames: u64,
+}
+
+struct Decoder(Child);
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write_fruc(
+    mut decoded: impl Read,
+    mut encoded: impl Write,
+    size: (u32, u32),
+    frames: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut fruc = crate::gpu::Fruc::new(size.0, size.1)?;
+    let mut original = vec![0; fruc.frame_bytes()];
+    let mut generated = vec![0; original.len()];
+    for _ in 0..frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Processing cancelled".into());
+        }
+        decoded
+            .read_exact(&mut original)
+            .map_err(|e| format!("Could not read the original video frame: {e}"))?;
+        if fruc.process(&original, &mut generated)? {
+            encoded.write_all(&generated).map_err(|e| e.to_string())?;
+        }
+        encoded.write_all(&original).map_err(|e| e.to_string())?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Processing cancelled".into());
+    }
+    if frames > 0 {
+        encoded.write_all(&original).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn smooth_clip(
     encoder: &Path,
     clip: &Clip,
+    method: usize,
     cancel: Arc<AtomicBool>,
     events: &mpsc::Sender<Event>,
 ) -> Result<PathBuf, String> {
@@ -1060,23 +1192,66 @@ fn smooth_clip(
             .map_err(|error| error.to_string())?,
     );
     let result = (|| {
-        let offset = video_start_time(encoder, &clip.path)?;
+        let (offset, size) = video_info(encoder, &clip.path)?;
         if cancel.load(Ordering::Relaxed) {
             return Err("Processing cancelled".into());
         }
-        let filter = format!(
-            "setpts=PTS-STARTPTS,tpad=start=2:start_mode=clone:stop=3:stop_mode=clone,minterpolate=fps={target}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,setpts=PTS-2/{}/TB,trim=start=0,setpts=PTS-STARTPTS,trim=end_frame={frames},setpts=PTS+{offset:.12}/TB",
-            clip.fps
-        );
+        let filter = if method == 1 {
+            format!("setpts=PTS+{offset:.12}/TB")
+        } else {
+            format!(
+                "setpts=PTS-STARTPTS,tpad=start=2:start_mode=clone:stop=3:stop_mode=clone,minterpolate=fps={target}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,setpts=PTS-2/{}/TB,trim=start=0,setpts=PTS-STARTPTS,trim=end_frame={frames},setpts=PTS+{offset:.12}/TB",
+                clip.fps
+            )
+        };
         let mut cmd = command(encoder);
         let timebase = if extension == "avi" {
             target
         } else {
             target * 1000
         };
-        cmd.args(["-xerror", "-i"]).arg(&clip.path).args([
+        cmd.args(["-xerror", "-i"]).arg(&clip.path);
+        let input = if method == 1 {
+            cmd.args([
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "nv12",
+                "-video_size",
+                &format!("{}x{}", size.0, size.1),
+                "-framerate",
+                &target.to_string(),
+                "-i",
+                "pipe:0",
+            ]);
+            let mut decoder = command(encoder);
+            decoder.args(["-xerror", "-i"]).arg(&clip.path).args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-pix_fmt",
+                "nv12",
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                &clip.frames.to_string(),
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            Some(FrucInput {
+                decoder,
+                size,
+                frames: clip.frames,
+            })
+        } else {
+            None
+        };
+        cmd.args([
             "-map",
-            "0:v:0",
+            if method == 1 { "1:v:0" } else { "0:v:0" },
             "-map",
             "0:a?",
             "-map_metadata",
@@ -1112,6 +1287,24 @@ fn smooth_clip(
                 let _ = events.send(Event::Encoder("CPU MPEG-4".into(), String::new()));
                 cmd.args(["-c:v", "mpeg4", "-q:v", "2", "-bf", "0"]);
             }
+            _ if method == 1 => {
+                let _ = events.send(Event::Encoder(
+                    "Nvidia Frame Generation".into(),
+                    String::new(),
+                ));
+                cmd.args([
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-cq",
+                    "18",
+                    "-b:v",
+                    "0",
+                    "-bf",
+                    "0",
+                ]);
+            }
             _ => {
                 let _ = events.send(Event::Encoder("CPU x264".into(), String::new()));
                 cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", "18"]);
@@ -1130,6 +1323,7 @@ fn smooth_clip(
             None,
             Some(cancel.clone()),
             Some((events, "Smoothing", Some(frames))),
+            input,
         )?;
         if written != frames {
             return Err("Smoothing did not preserve all video frames".into());
@@ -1149,7 +1343,7 @@ fn smooth_clip(
     result
 }
 
-fn video_start_time(encoder: &Path, path: &Path) -> Result<f64, String> {
+fn video_info(encoder: &Path, path: &Path) -> Result<(f64, (u32, u32)), String> {
     let result = command(encoder)
         .arg("-i")
         .arg(path)
@@ -1172,6 +1366,7 @@ fn video_start_time(encoder: &Path, path: &Path) -> Result<f64, String> {
         return Err("Could not read the original video timing".into());
     }
     let mut timebase = None;
+    let mut size = None;
     for line in String::from_utf8_lossy(&result.stdout).lines() {
         if line.starts_with("#tb") {
             timebase = line
@@ -1181,6 +1376,13 @@ fn video_start_time(encoder: &Path, path: &Path) -> Result<f64, String> {
                     let numerator = n.parse::<f64>().ok()?;
                     let denominator = d.parse::<f64>().ok()?;
                     (denominator > 0.0).then_some(numerator / denominator)
+                });
+        } else if line.starts_with("#dimensions") {
+            size = line
+                .split_once(':')
+                .and_then(|(_, s)| s.trim().split_once('x'))
+                .and_then(|(w, h)| {
+                    Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
                 });
         } else if !line.starts_with('#') {
             let fields: Vec<_> = line.split(',').collect();
@@ -1193,7 +1395,7 @@ fn video_start_time(encoder: &Path, path: &Path) -> Result<f64, String> {
             if let Some(pts) = timestamp(2).or_else(|| timestamp(1)) {
                 let value = pts as f64 * timebase.ok_or("Missing video time base")?;
                 if value.is_finite() {
-                    return Ok(value);
+                    return Ok((value, size.ok_or("Missing video dimensions")?));
                 }
             }
         }

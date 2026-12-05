@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    ffi::{CStr, c_void},
     mem::ManuallyDrop,
     os::windows::ffi::OsStrExt,
     path::Path,
@@ -10,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
@@ -1040,5 +1042,269 @@ impl Encoder {
         unsafe { self.sink.writer.as_ref().unwrap().Finalize() }
             .map_err(|e| format!("Hardware encoder finalization: {e}"))?;
         Ok(self.hardware.borrow().encoded)
+    }
+}
+
+struct Library(windows_sys::Win32::Foundation::HMODULE);
+
+impl Library {
+    fn open(path: &Path, flags: u32) -> Result<Self, String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                flags,
+            )
+        };
+        if handle.is_null() {
+            return Err(format!(
+                "Could not load {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(handle))
+    }
+
+    unsafe fn function<T: Copy>(&self, name: &CStr) -> Result<T, String> {
+        let address = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.0, name.as_ptr().cast())
+        }
+        .ok_or_else(|| format!("Missing GPU function: {}", name.to_string_lossy()))?;
+        if std::mem::size_of::<T>() != std::mem::size_of_val(&address) {
+            return Err("Invalid GPU function signature".into());
+        }
+        Ok(unsafe { std::mem::transmute_copy(&address) })
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::FreeLibrary(self.0);
+        }
+    }
+}
+
+fn gpu_status(status: i32, operation: &str) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("{operation} failed ({status})"))
+    }
+}
+
+struct Cuda {
+    context: *mut c_void,
+    allocate: unsafe extern "system" fn(*mut u64, usize) -> i32,
+    free: unsafe extern "system" fn(u64) -> i32,
+    upload: unsafe extern "system" fn(u64, *const c_void, usize) -> i32,
+    download: unsafe extern "system" fn(*mut c_void, u64, usize) -> i32,
+    destroy: unsafe extern "system" fn(*mut c_void) -> i32,
+    _library: Library,
+}
+
+impl Cuda {
+    fn new() -> Result<Self, String> {
+        unsafe {
+            let library = Library::open(Path::new("nvcuda.dll"), 0x800)?;
+            let init: unsafe extern "system" fn(u32) -> i32 = library.function(c"cuInit")?;
+            let device_get: unsafe extern "system" fn(*mut i32, i32) -> i32 =
+                library.function(c"cuDeviceGet")?;
+            let create: unsafe extern "system" fn(*mut *mut c_void, u32, i32) -> i32 =
+                library.function(c"cuCtxCreate_v2")?;
+            let mut value = Self {
+                context: std::ptr::null_mut(),
+                allocate: library.function(c"cuMemAlloc_v2")?,
+                free: library.function(c"cuMemFree_v2")?,
+                upload: library.function(c"cuMemcpyHtoD_v2")?,
+                download: library.function(c"cuMemcpyDtoH_v2")?,
+                destroy: library.function(c"cuCtxDestroy_v2")?,
+                _library: library,
+            };
+            gpu_status(init(0), "CUDA initialization")?;
+            let mut device = 0;
+            gpu_status(device_get(&mut device, 0), "NVIDIA device selection")?;
+            gpu_status(
+                create(&mut value.context, 0, device),
+                "CUDA context creation",
+            )?;
+            Ok(value)
+        }
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            unsafe {
+                (self.destroy)(self.context);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct FrucParams {
+    input: *mut c_void,
+    input_time: i64,
+    output: *mut c_void,
+    output_time: i64,
+}
+
+pub struct Fruc {
+    handle: *mut c_void,
+    process: unsafe extern "system" fn(*mut c_void, *mut FrucParams) -> i32,
+    delete: unsafe extern "system" fn(*mut c_void),
+    buffers: Box<[u64; 3]>,
+    length: usize,
+    index: u64,
+    _adapter: Library,
+    _runtime: Library,
+    cuda: Cuda,
+}
+
+impl Fruc {
+    pub fn frame_bytes(&self) -> usize {
+        self.length
+    }
+
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0
+            || height == 0
+            || width % 2 != 0
+            || height % 2 != 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+        {
+            return Err("Nvidia Frame Generation requires even video dimensions".into());
+        }
+        let length = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .map(|n| n / 2)
+            .ok_or("Video dimensions are too large")?;
+        let mut folders = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                folders.extend([
+                    parent.join("tools/fruc"),
+                    parent.join("fruc"),
+                    parent.to_owned(),
+                ]);
+            }
+        }
+        folders.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fruc"));
+        let folder = folders
+            .into_iter()
+            .find(|p| {
+                ["NvOFFRUC.dll", "NVEncNVOFFRUC.dll", "cudart64_110.dll"]
+                    .iter()
+                    .all(|name| p.join(name).is_file())
+            })
+            .ok_or("Nvidia Frame Generation libraries are missing from tools/fruc")?
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        unsafe {
+            let cuda = Cuda::new()?;
+            let runtime = Library::open(&folder.join("NvOFFRUC.dll"), 0x1100)?;
+            let adapter = Library::open(&folder.join("NVEncNVOFFRUC.dll"), 0x1100)?;
+            let create: unsafe extern "system" fn(*mut *mut c_void) -> i32 =
+                adapter.function(c"NVEncNVOFFRUCCreate")?;
+            let load: unsafe extern "system" fn(*mut c_void) -> i32 =
+                adapter.function(c"NVEncNVOFFRUCLoad")?;
+            let create_handle: unsafe extern "system" fn(*mut c_void, i32, i32, bool) -> i32 =
+                adapter.function(c"NVEncNVOFFRUCCreateFURCHandle")?;
+            let register: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> i32 = adapter.function(c"NVEncNVOFFRUCRegisterResource")?;
+            let mut value = Self {
+                handle: std::ptr::null_mut(),
+                process: adapter.function(c"NVEncNVOFFRUCProc")?,
+                delete: adapter.function(c"NVEncNVOFFRUCDelete")?,
+                buffers: Box::new([0; 3]),
+                length,
+                index: 0,
+                _adapter: adapter,
+                _runtime: runtime,
+                cuda,
+            };
+            gpu_status(create(&mut value.handle), "FRUC adapter creation")?;
+            gpu_status(load(value.handle), "FRUC library loading")?;
+            gpu_status(
+                create_handle(value.handle, width as i32, height as i32, true),
+                "FRUC initialization",
+            )?;
+            for buffer in value.buffers.iter_mut() {
+                gpu_status(
+                    (value.cuda.allocate)(buffer, length),
+                    "GPU frame allocation",
+                )?;
+            }
+            let [a, b, c] = &mut *value.buffers;
+            gpu_status(
+                register(
+                    value.handle,
+                    (a as *mut u64).cast(),
+                    (b as *mut u64).cast(),
+                    (c as *mut u64).cast(),
+                ),
+                "FRUC resource registration",
+            )?;
+            Ok(value)
+        }
+    }
+
+    pub fn process(&mut self, input: &[u8], output: &mut [u8]) -> Result<bool, String> {
+        if input.len() != self.length || output.len() != self.length {
+            return Err("Unexpected Nvidia Frame Generation frame size".into());
+        }
+        let slot = (self.index % 2) as usize;
+        let timestamp = self
+            .index
+            .checked_mul(2)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or("Video is too long")?;
+        unsafe {
+            gpu_status(
+                (self.cuda.upload)(self.buffers[slot], input.as_ptr().cast(), self.length),
+                "GPU frame upload",
+            )?;
+            let mut params = FrucParams {
+                input: (&mut self.buffers[slot] as *mut u64).cast(),
+                input_time: timestamp,
+                output: (&mut self.buffers[2] as *mut u64).cast(),
+                output_time: timestamp.saturating_sub(1).max(0),
+            };
+            gpu_status(
+                (self.process)(self.handle, &mut params),
+                "Nvidia Frame Generation",
+            )?;
+            if self.index > 0 {
+                gpu_status(
+                    (self.cuda.download)(output.as_mut_ptr().cast(), self.buffers[2], self.length),
+                    "Generated frame download",
+                )?;
+            }
+        }
+        self.index += 1;
+        Ok(self.index > 1)
+    }
+}
+
+impl Drop for Fruc {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                (self.delete)(self.handle);
+            }
+            for buffer in self.buffers.iter().copied().filter(|p| *p != 0) {
+                (self.cuda.free)(buffer);
+            }
+        }
     }
 }

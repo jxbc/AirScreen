@@ -60,7 +60,10 @@ impl App {
             .smoothing_source
             .clone()
             .ok_or("No original recording available")?;
-        self.session = Some(recorder::Session::smooth(clip)?);
+        self.session = Some(recorder::Session::smooth(
+            clip,
+            self.config.smoothing_method,
+        )?);
         self.phase = 5;
         ui.set_phase(5);
         ui.set_status("Smoothing".into());
@@ -133,6 +136,7 @@ impl App {
         ui.set_gpu_capture(c.gpu_capture);
         ui.set_recording_log(c.recording_log);
         ui.set_interpolation_enabled(c.interpolate);
+        ui.set_smoothing_method(c.smoothing_method as i32);
         ui.set_interpolation_target(format!("{} FPS (×2)", settings::FPS[c.fps] * 2).into());
         ui.set_resolution_index(c.resolution as i32);
         ui.set_priority_index(c.priority as i32);
@@ -462,6 +466,7 @@ impl App {
             "fps" => self.config.fps = n.min(8),
             "encoder" => self.config.encoder = n.min(settings::ENCODERS.len() - 1),
             "interpolate" => self.config.interpolate = n != 0,
+            "smoothing-method" => self.config.smoothing_method = n.min(1),
             "gpu-capture" => self.config.gpu_capture = n != 0,
             "recording-log" => self.config.recording_log = n != 0,
             "timer" => self.config.timer = n.min(3),

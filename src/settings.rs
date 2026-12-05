@@ -72,6 +72,7 @@ pub struct Config {
     pub gpu_capture: bool,
     pub recording_log: bool,
     pub interpolate: bool,
+    pub smoothing_method: usize,
     pub last_original: Option<Clip>,
     pub resolution: usize,
     pub bitrate: u32,
@@ -105,6 +106,7 @@ impl Default for Config {
             gpu_capture: false,
             recording_log: true,
             interpolate: false,
+            smoothing_method: 0,
             last_original: None,
             resolution: 0,
             bitrate: 16,
@@ -172,6 +174,7 @@ impl Config {
         value.fps = value.fps.min(8);
         value.format = value.format.min(3);
         value.encoder = value.encoder.min(ENCODERS.len() - 1);
+        value.smoothing_method = value.smoothing_method.min(1);
         value.resolution = value.resolution.min(6);
         value.timer = value.timer.min(3);
         value.source = value.source.min(2);
