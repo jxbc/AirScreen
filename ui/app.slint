@@ -1,0 +1,338 @@
+import { SwagTheme, SwagButton, SwagSelect, SwagSlider, SwagInput, SwagNumberInput, SwagTabs, switcher, SwagCheckBox, SwagChip, SwagProgress, MynaIcons } from "@swagui";
+import { ScrollView } from "std-widgets.slint";
+
+component IconButton inherits SwagButton {
+    size: small; compact: true; kind: ghost; icon-size: 19px; api-help: false;
+    accessible-label: self.tooltip;
+}
+
+component ChoiceButton inherits SwagButton {
+    size: small;
+    height: 36px;
+    api-help: false;
+}
+
+component FooterButton inherits SwagButton {
+    size: small;
+    kind: ghost;
+    height: 28px;
+    horizontal-padding: 16px;
+    font-size: 11px;
+    icon-size: 14px;
+    api-help: false;
+}
+
+component StatusChip inherits SwagChip {
+    in property <string> state: "Ready";
+    in property <bool> revealed: true;
+    in property <float> progress: -1;
+    text: root.state + (root.progress >= 0 && (root.state == "Saving" || root.state == "Recovering" || root.state == "Smoothing") ? " " + round(root.progress) + "%" : "");
+    icon: root.state == "Saved" ? MynaIcons.check : root.state == "Error" || root.state == "Cancelled" ? MynaIcons.x : root.state == "Paused" ? MynaIcons.pause : root.state == "Recording" ? MynaIcons.play : root.state == "Saving" || root.state == "Recovering" ? MynaIcons.folder : MynaIcons.clock-circle;
+    background: root.state == "Saved" ? #116735 : root.state == "Error" || root.state == "Recording" ? #b51f2b : root.state == "Paused" || root.state == "Starting" || root.state == "Get ready" ? #805300 : root.state == "Saving" || root.state == "Recovering" ? #174da7 : root.state == "Smoothing" || root.state == "Cancelling" ? #5427a7 : #30343f;
+    border-width: 0px;
+    height: 28px;
+    enabled: false;
+    selectable: false;
+    api-help: false;
+    opacity: root.revealed ? 1 : 0;
+    accessible-role: none;
+}
+component Label inherits Text {
+    color: SwagTheme.secondary; font-size: 12px; vertical-alignment: center;
+}
+
+component Heading inherits Text {
+    color: SwagTheme.foreground; font-size: 13px; font-weight: 600; vertical-alignment: center;
+}
+
+component Meter inherits Rectangle {
+    in property <float> level;
+    in property <image> icon;
+    in property <bool> muted;
+    width: 110px; height: 15px;
+    Image { x: 0px; width: 13px; height: 13px; y: 1px; source: root.icon; colorize: root.muted ? #565863 : #9699a5; }
+    for bar in 18: Rectangle {
+        x: 21px + bar * 5px; y: 3px; width: 3px; height: 9px; border-radius: 1px;
+        background: !root.muted && root.level > bar / 18 ? (bar > 15 ? #ff3b30 : bar > 12 ? #ffd400 : #00ed7c) : #292b33;
+        animate background { duration: 70ms; }
+    }
+}
+
+component SectionRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 24px; min-height: 44px;
+    Label { text: root.label; width: 168px; }
+    @children
+}
+
+export component AppWindow inherits Window {
+    title: "AirScreen";
+    icon: @image-url("../assets/app.png");
+    no-frame: true;
+    width: 760px;
+    height: root.panel == "" ? 164px : root.panel == "settings" ? 650px : root.panel == "source" ? (root.source-mode == 2 ? 500px : 350px) : root.panel == "mic" || root.panel == "sound" ? 370px : 280px;
+    
+    background: #131419;
+    default-font-family: SwagTheme.font-family; default-font-size: 13px;
+    in property <int> phase;
+    in property <int> countdown;
+    in property <string> elapsed: "00:00:00";
+    in property <string> status: "Ready";
+    out property <bool> status-shown: true;
+    in property <string> error;
+    in property <string> last-file;
+    in property <int> recovery-count;
+    in property <[string]> encoder-options;
+    in-out property <int> encoder-index;
+    in property <string> encoder-name;
+    in property <string> encoder-info;
+    in property <float> processing-progress: -1;
+    in property <string> original-file;
+    in property <bool> can-smooth;
+    in-out property <bool> interpolation-enabled;
+    in-out property <bool> gpu-capture;
+    in-out property <bool> recording-log;
+    in property <string> interpolation-target;
+    in property <string> source-label: "Full screen";
+    in property <string> source-detail;
+    in property <string> size-estimate;
+    in property <[string]> displays;
+    in property <[string]> windows;
+    in property <[string]> microphones;
+    in property <[string]> outputs;
+    in property <float> mic-level;
+    in property <float> sound-level;
+    in-out property <bool> mic-muted;
+    in-out property <bool> sound-muted;
+    in-out property <int> mic-index;
+    in-out property <int> sound-index;
+    in-out property <int> source-mode;
+    in-out property <int> display-index;
+    in-out property <int> window-index;
+    in-out property <int> region-preset;
+    in-out property <float> region-width: 1240;
+    in-out property <float> region-height: 720;
+    in-out property <int> timer-index: 1;
+    in-out property <int> fps-index: 3;
+    in-out property <int> format-index;
+    in-out property <int> resolution-index;
+    in-out property <int> priority-index: 1;
+    in-out property <int> audio-bitrate-index: 2;
+    in-out property <int> sample-rate-index: 1;
+    in-out property <float> mic-gain: 100;
+    in-out property <float> sound-gain: 100;
+    in-out property <float> video-bitrate: 16;
+    in-out property <bool> auto-bitrate: true;
+    in-out property <int> compression-index: 1;
+    in-out property <bool> capture-cursor: true;
+    in-out property <string> output-folder;
+    in-out property <[string]> bindings;
+    in property <int> binding-action: -1;
+    in property <string> conflict;
+    in-out property <string> panel;
+    in-out property <int> settings-tab;
+    private property <[string]> fps-options: ["15", "30", "50", "60", "90", "120", "144", "175", "240"];
+    private property <bool> locked: root.phase != 0;
+    callback action(string);
+    callback change(string, int);
+    callback text-change(string, string);
+    callback keyboard-input(string, int, bool) -> bool;
+    callback minimize;
+    callback request-close;
+
+    changed status => { root.status-shown = true; }
+    changed error => { if root.error != "" { root.status-shown = true; } }
+    Timer { running: root.status == "Saved" && root.error == "" && root.status-shown; interval: 5s; triggered => { root.status-shown = false; } }
+    changed binding-action => { if root.binding-action >= 0 { input-scope.focus(); } }
+
+    function toggle-panel(name: string) {
+        root.panel = root.panel == name ? "" : name;
+        if root.panel == "source" { root.action("refresh-sources"); }
+        if root.panel == "mic" || root.panel == "sound" { root.action("refresh-audio"); }
+    }
+
+    input-scope := FocusScope {
+    focus-on-click: false;
+    capture-key-pressed(event) => {
+        let modifiers = (event.modifiers.control ? 2 : 0) + (event.modifiers.alt ? 1 : 0) + (event.modifiers.shift ? 4 : 0) + (event.modifiers.meta ? 8 : 0);
+        return root.keyboard-input(event.text, modifiers, event.repeat) ? accept : reject;
+    }
+    capture-key-released(event) => { return root.binding-action >= 0 ? accept : reject; }
+    Rectangle { border-radius: 14px; border-width: 1px; border-color: #303139; background: #131419; }
+    WindowMoveArea {
+        x: 1px; y: 1px; width: root.width - 2px; height: 43px;
+        HorizontalLayout {
+            padding-left: 20px; padding-right: 12px; spacing: 9px;
+            Rectangle {
+                width: 19px;
+                Image { width: 19px; height: 19px; y: (parent.height - self.height) / 2; source: @image-url("../assets/app.png"); image-fit: contain; }
+            }
+            Heading { text: "AirScreen"; }
+            Rectangle { horizontal-stretch: 1; }
+            StatusChip { state: root.error != "" && root.phase == 0 ? "Error" : root.status; progress: root.processing-progress; revealed: root.status-shown; y: (parent.height - self.height) / 2; }
+            Rectangle { width: 10px; }
+            IconButton { icon: MynaIcons.cog; tooltip: "Settings"; clicked => { root.toggle-panel("settings"); } }
+            IconButton { icon: MynaIcons.minus; tooltip: "Minimize"; clicked => { root.minimize(); } }
+            IconButton { icon: MynaIcons.x; tooltip: root.locked ? "Stop and close" : "Close"; clicked => { root.request-close(); } }
+        }
+    }
+    HorizontalLayout {
+        x: 20px; y: 55px; width: root.width - 40px; height: 58px; spacing: 13px;
+        Rectangle {
+            width: 58px; height: 58px; border-radius: 20px;
+            background: transparent;
+            accessible-role: button; accessible-label: root.phase == 0 ? "Start recording" : "Stop recording";
+            accessible-enabled: root.phase < 4;
+            accessible-action-default => { root.action("record"); }
+            Rectangle {
+                width: root.phase == 0 ? 26px : 21px; height: self.width;
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                border-radius: root.phase == 0 ? 13px : 5px; background: #ff3b30;
+                opacity: root.phase >= 4 ? 0.4 : 1;
+                animate width, height, border-radius, opacity { duration: 240ms; easing: ease-in-out; }
+            }
+            rec-touch := TouchArea { enabled: root.phase < 4; clicked => { rec-focus.focus(); root.action("record"); } }
+            rec-focus := FocusScope { enabled: root.phase < 4; focus-on-click: false; key-pressed(e) => { if e.text == Key.Space || e.text == Key.Return { root.action("record"); return accept; } return reject; } }
+        }
+        VerticalLayout {
+            width: 100px; spacing: 3px; alignment: center;
+            Text { text: root.phase == 1 ? "0:0" + root.countdown : root.elapsed; color: #f2f1f4; font-size: 20px; font-weight: 600; vertical-alignment: center; }
+            Label { text: root.phase == 0 ? "Start recording" : root.phase == 1 ? "Get ready" : root.phase == 3 ? "Paused" : root.phase >= 4 ? root.status : "Recording"; font-size: 11px; }
+        }
+        Rectangle { width: 36px; IconButton { y: 11px; icon: root.phase == 3 ? MynaIcons.play : MynaIcons.pause; tooltip: root.phase == 3 ? "Resume" : "Pause"; enabled: root.phase == 2 || root.phase == 3; clicked => { root.action("pause"); } } }
+        Rectangle { width: 1px; height: 30px; y: 14px; background: #303139; }
+        Rectangle { width: 40px; IconButton { y: 11px; icon: root.source-mode == 2 ? MynaIcons.crop : root.source-mode == 1 ? MynaIcons.square : MynaIcons.monitor; tooltip: root.source-label; enabled: !root.locked; clicked => { root.toggle-panel("source"); } } }
+        Rectangle {
+            width: 40px;
+            IconButton { y: 11px; icon: MynaIcons.clock-circle; tooltip: "Start delay"; enabled: !root.locked; clicked => { root.toggle-panel("timer"); } }
+            if root.timer-index > 0: Text { x: 24px; y: 9px; text: root.timer-index == 1 ? "3" : root.timer-index == 2 ? "5" : "10"; font-size: 10px; font-weight: 700; color: #e6bf84; }
+        }
+        HorizontalLayout {
+            spacing: 0px; width: 58px; alignment: start;
+            Rectangle { width: 36px; IconButton { y: 11px; icon: root.mic-muted ? MynaIcons.microphone-off : MynaIcons.microphone; foreground: root.mic-muted ? #f08b87 : #d7d8df; tooltip: root.mic-muted ? "Unmute microphone" : "Mute microphone"; clicked => { root.mic-muted = !root.mic-muted; root.change("mic-muted", root.mic-muted ? 1 : 0); } } }
+            Rectangle { width: 22px; IconButton { y: 11px; width: 22px;  icon-size: 13px; icon: MynaIcons.chevron-down; tooltip: "Microphone source"; clicked => { root.toggle-panel("mic"); } } }
+        }
+        HorizontalLayout {
+            spacing: 0px; width: 58px; alignment: start;
+            Rectangle { width: 36px; IconButton { y: 11px; icon: root.sound-muted ? MynaIcons.volume-x : MynaIcons.volume-high; foreground: root.sound-muted ? #f08b87 : #d7d8df; tooltip: root.sound-muted ? "Unmute system audio" : "Mute system audio"; clicked => { root.sound-muted = !root.sound-muted; root.change("sound-muted", root.sound-muted ? 1 : 0); } } }
+            Rectangle { width: 22px; IconButton { y: 11px; width: 22px;  icon-size: 13px; icon: MynaIcons.chevron-down; tooltip: "System audio source"; clicked => { root.toggle-panel("sound"); } } }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout { width: 110px; alignment: center; spacing: 5px; Meter { level: root.mic-level; muted: root.mic-muted; icon: MynaIcons.microphone; } Meter { level: root.sound-level; muted: root.sound-muted; icon: MynaIcons.volume-high; } }
+        Rectangle {
+            width: 61px;
+            Text { text: root.fps-options[root.fps-index] + " FPS"; font-weight: 700; font-size: 14px; color: fps-touch.has-hover ? #f4a8a1 : #e4e4eb; vertical-alignment: center; }
+            fps-touch := TouchArea { enabled: !root.locked; clicked => { root.toggle-panel("fps"); } }
+            accessible-role: button; accessible-label: "Frame rate"; accessible-action-default => { if !root.locked { root.toggle-panel("fps"); } }
+        }
+    }
+    HorizontalLayout {
+        x: 22px; y: 122px; width: root.width - 42px; height: 28px; spacing: 4px;
+        Label { text: root.error != "" ? root.error : root.source-label + (root.source-detail != "" ? "   " + root.source-detail : ""); color: root.error != "" ? #f29690 : #858894; overflow: elide; horizontal-stretch: 1; font-size: 11px; }
+        if root.encoder-name != "" && root.recovery-count == 0: Label { text: root.encoder-name; font-size: 11px; }
+        if root.recovery-count == 0: Label { text: root.size-estimate; font-size: 11px; }
+        if root.recovery-count > 0: Label { text: root.recovery-count == 1 ? "Unfinished recording" : root.recovery-count + " unfinished recordings"; font-size: 11px; }
+        if root.recovery-count > 0: FooterButton { text: "Recover"; kind: soft; enabled: !root.locked; clicked => { root.action("recover"); } }
+        if root.recovery-count > 0: FooterButton { text: "Later"; enabled: !root.locked; clicked => { root.action("defer-recovery"); } }
+        if root.recovery-count > 0: IconButton { height: 28px; horizontal-padding: 8px; icon-size: 14px; icon: MynaIcons.folder; tooltip: "Open original tracks"; clicked => { root.action("recovery-folder"); } }
+        if root.last-file != "" && root.recovery-count == 0: FooterButton { text: "Show file"; clicked => { root.action("show-file"); } }
+        if root.original-file != "" && root.recovery-count == 0: FooterButton { text: "Original"; clicked => { root.action("show-original"); } }
+        if root.can-smooth && root.phase == 0 && root.recovery-count == 0: FooterButton { text: root.original-file == root.last-file ? "Smooth" : "Smooth again"; icon: MynaIcons.lightning-solid; kind: success; background: #00d878; foreground: #082b1b; border-width: 0px; clicked => { root.action("smooth"); } }
+        if root.phase == 5: FooterButton { text: "Cancel"; enabled: root.status != "Cancelling"; clicked => { root.action("cancel-smoothing"); } }
+        IconButton { height: 28px; horizontal-padding: 8px; icon-size: 14px; icon: MynaIcons.folder; tooltip: "Open recordings"; clicked => { root.action("open-folder"); } }
+    }
+    if root.phase >= 4: SwagProgress { x: 22px; y: 153px; width: root.width - 44px; height: 4px; value: root.processing-progress; indeterminate: root.processing-progress < 0; tint: root.phase == 5 ? #8b4dff : #2687ff; api-help: false; }
+    if root.panel != "": Rectangle {
+        x: 20px; y: 164px; width: root.width - 40px; height: root.height - 182px;
+        Rectangle { x: 0px; y: 0px; height: 1px; background: #2b2d35; }
+        VerticalLayout {
+            padding-top: 17px; spacing: 14px; alignment: start;
+            HorizontalLayout {
+                Heading { text: root.panel == "settings" ? "Settings" : root.panel == "source" ? "Capture" : root.panel == "mic" ? "Microphone" : root.panel == "sound" ? "System audio" : root.panel == "fps" ? "Frame rate" : "Start delay"; font-size: 16px; }
+                Rectangle { horizontal-stretch: 1; }
+                IconButton { height: 24px; icon-size: 16px; icon: MynaIcons.x; tooltip: "Close panel"; clicked => { root.panel = ""; } }
+            }
+            if root.panel == "timer" || root.panel == "fps": HorizontalLayout {
+                spacing: 8px; alignment: start;
+                for option[index] in root.panel == "fps" ? root.fps-options : ["Off", "3 seconds", "5 seconds", "10 seconds"]: ChoiceButton {
+                    text: option; kind: (root.panel == "fps" ? root.fps-index : root.timer-index) == index ? soft : ghost;
+                    clicked => { if root.panel == "fps" { root.fps-index = index; root.change("fps", index); } else { root.timer-index = index; root.change("timer", index); } root.panel = ""; }
+                }
+            }
+            if root.panel == "mic" || root.panel == "sound": VerticalLayout {
+                spacing: 16px; alignment: start;
+                SwagSelect { label: "Source"; options: root.panel == "mic" ? root.microphones : root.outputs; current-index: root.panel == "mic" ? root.mic-index : root.sound-index; enabled: !root.locked; selected(i) => { root.change(root.panel == "mic" ? "mic" : "sound", i); } }
+                HorizontalLayout { Label { text: "Capture volume"; width: 120px; } SwagSlider { maximum: 200; value: root.panel == "mic" ? root.mic-gain : root.sound-gain; edited(v) => { root.change(root.panel == "mic" ? "mic-gain" : "sound-gain", round(v)); } } Heading { width: 46px; text: round(root.panel == "mic" ? root.mic-gain : root.sound-gain) + "%"; horizontal-alignment: right; } }
+            }
+            if root.panel == "source": VerticalLayout {
+                spacing: 16px; alignment: start;
+                HorizontalLayout {
+                    spacing: 8px; alignment: start;
+                    for name[index] in ["Full screen", "Window", "Region"] : ChoiceButton { text: name; kind: root.source-mode == index ? soft : ghost; enabled: !root.locked; clicked => { root.change("source-mode", index); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    IconButton { icon: MynaIcons.refresh; tooltip: "Refresh sources"; enabled: !root.locked; clicked => { root.action("refresh-sources"); } }
+                }
+                SwagSelect { label: root.source-mode == 1 ? "Window" : "Display"; options: root.source-mode == 1 ? root.windows : root.displays; current-index: root.source-mode == 1 ? root.window-index : root.display-index; enabled: !root.locked; selected(i) => { root.change(root.source-mode == 1 ? "window" : "display", i); } }
+                if root.source-mode == 2: HorizontalLayout {
+                    spacing: 12px;
+                    SwagSelect { label: "Preset"; options: ["1240 × 720", "TikTok 1080 × 1920", "1920 × 1080", "1280 × 720", "1080 × 1080", "Custom"]; current-index <=> root.region-preset; selected(i) => { root.change("region-preset", i); } }
+                    SwagInput { label: "Width"; text: round(root.region-width); enabled: root.region-preset == 5; accepted(t) => { root.text-change("region-width", t); } changed has-focus => { if !self.has-focus && self.enabled { root.text-change("region-width", self.text); } } }
+                    SwagInput { label: "Height"; text: round(root.region-height); enabled: root.region-preset == 5; accepted(t) => { root.text-change("region-height", t); } changed has-focus => { if !self.has-focus && self.enabled { root.text-change("region-height", self.text); } } }
+                }
+                if root.source-mode == 2: HorizontalLayout { alignment: end; spacing: 8px; SwagButton { text: "Draw region"; icon: MynaIcons.crop; size: small; kind: soft; api-help: false; clicked => { root.action("draw-region"); root.panel = ""; } } SwagButton { text: "Show frame"; size: small; kind: solid; api-help: false; clicked => { root.action("show-region"); root.panel = ""; } } }
+            }
+            if root.panel == "settings": VerticalLayout {
+                spacing: 18px; alignment: start;
+                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance"]; current-index <=> root.settings-tab; animated: true; api-help: false; }
+                ScrollView {
+                    height: 330px;
+                    VerticalLayout {
+                        spacing: 12px; padding-right: 10px; alignment: start;
+                        if root.settings-tab == 0: VerticalLayout {
+                            spacing: 12px;
+                            SectionRow { label: "Format"; SwagSelect { options: ["MP4", "WebM", "AVI", "MKV"]; current-index <=> root.format-index; enabled: !root.locked; selected(i) => { root.change("format", i); } } }
+                            if root.format-index == 0 || root.format-index == 3: SectionRow { label: "Encoder"; SwagSelect { options: root.encoder-options; current-index <=> root.encoder-index; enabled: !root.locked; selected(i) => { root.change("encoder", i); } } }
+                            if root.encoder-info != "": Label { text: root.encoder-info; wrap: word-wrap; font-size: 11px; }
+                            SectionRow { label: "Frame rate"; SwagSelect { options: root.fps-options; current-index <=> root.fps-index; enabled: !root.locked; selected(i) => { root.change("fps", i); } } }
+                            SectionRow { label: "Resolution"; SwagSelect { options: ["Source", "1920 × 1080", "1280 × 720", "2560 × 1440", "3840 × 2160", "1080 × 1920", "1080 × 1080"]; current-index <=> root.resolution-index; enabled: !root.locked; selected(i) => { root.change("resolution", i); } } }
+                            SectionRow { label: "Compression"; SwagSelect { options: ["Low", "Balanced", "High"]; placeholder: "Custom"; current-index: root.auto-bitrate ? root.compression-index : -1; enabled: !root.locked; selected(i) => { root.change("compression", i); } } }
+                            SectionRow { label: "Video bitrate"; SwagNumberInput { minimum: 1; maximum: 200; value <=> root.video-bitrate; enabled: !root.locked && !root.auto-bitrate; edited(v) => { root.change("bitrate", round(v)); } } Label { text: "Mbps"; } switcher { text: "Auto"; scale: 0.75; checked <=> root.auto-bitrate; enabled: !root.locked; api-help: false; toggled(value) => { root.change("auto-bitrate", value ? 1 : 0); } } }
+                            SectionRow { label: "Mouse cursor"; SwagCheckBox { text: "Show"; accessible-label: "Show cursor"; checked <=> root.capture-cursor; enabled: !root.locked; api-help: false; toggled(value) => { root.change("cursor", value ? 1 : 0); } } }
+                            SectionRow { label: "Smoothing"; switcher { checked <=> root.interpolation-enabled; scale: 0.75; accessible-label: "Smoothing"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("interpolate", value ? 1 : 0); } } }
+                            if root.interpolation-enabled: SectionRow { label: "Method"; Label { text: "minterpolate (CPU)"; } }
+                            if root.interpolation-enabled: SectionRow { label: "Target frame rate"; Label { text: root.interpolation-target; } }
+                        }
+                        if root.settings-tab == 1: VerticalLayout {
+                            spacing: 12px;
+                            SectionRow { label: "Audio bitrate"; SwagSelect { options: ["96 kbps", "128 kbps", "192 kbps", "256 kbps", "320 kbps"]; current-index <=> root.audio-bitrate-index; enabled: !root.locked; selected(i) => { root.change("audio-bitrate", i); } } }
+                            SectionRow { label: "Sample rate"; SwagSelect { options: root.format-index == 1 ? ["48 kHz"] : ["44.1 kHz", "48 kHz"]; current-index: root.format-index == 1 ? 0 : root.sample-rate-index; enabled: !root.locked; selected(i) => { root.change("sample-rate", root.format-index == 1 ? 1 : i); } } }
+                            SectionRow { label: "Microphone"; SwagSelect { options: root.microphones; current-index <=> root.mic-index; enabled: !root.locked; selected(i) => { root.change("mic", i); } } }
+                            SectionRow { label: "System audio"; SwagSelect { options: root.outputs; current-index <=> root.sound-index; enabled: !root.locked; selected(i) => { root.change("sound", i); } } }
+                            SectionRow { label: "Microphone volume"; SwagSlider { maximum: 200; value <=> root.mic-gain; edited(v) => { root.change("mic-gain", round(v)); } } Heading { width: 45px; text: round(root.mic-gain) + "%"; } }
+                            SectionRow { label: "System volume"; SwagSlider { maximum: 200; value <=> root.sound-gain; edited(v) => { root.change("sound-gain", round(v)); } } Heading { width: 45px; text: round(root.sound-gain) + "%"; } }
+                        }
+                        if root.settings-tab == 2: VerticalLayout {
+                            spacing: 12px;
+                            for name[index] in ["Start", "Stop", "Pause", "Resume"] : SectionRow { label: name; SwagButton { text: root.binding-action == index ? "Press keys…" : root.bindings[index] == "" ? "Set shortcut" : root.bindings[index]; size: small; kind: root.binding-action == index ? soft : muted; api-help: false; clicked => { root.change("bind", index); } } IconButton { icon: MynaIcons.x; tooltip: "Clear shortcut"; clicked => { root.change("clear-bind", index); } } }
+                            if root.binding-action >= 0: Label { text: "Esc to cancel"; }
+                            if root.conflict != "": VerticalLayout { spacing: 8px; Heading { text: root.conflict; wrap: word-wrap; } HorizontalLayout { spacing: 8px; alignment: end; SwagButton { text: "Cancel"; size: small; kind: ghost; clicked => { root.action("cancel-bind"); } } SwagButton { text: "Combine"; size: small; kind: soft; clicked => { root.action("combine-bind"); } } } }
+                        }
+                        if root.settings-tab == 3: VerticalLayout {
+                            spacing: 12px;
+                            SectionRow { label: "Recording log"; switcher { checked <=> root.recording-log; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "Recording log"; toggled(value) => { root.change("recording-log", value ? 1 : 0); } } }
+                            SectionRow { label: "Language"; SwagSelect { options: ["English"]; current-index: 0; } }
+                            SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } SwagButton { text: "Browse"; size: small; kind: soft; clicked => { root.action("choose-folder"); } } }
+                        }
+                        if root.settings-tab == 4: VerticalLayout {
+                            spacing: 12px;
+                            SectionRow { label: "GPU capture (preview)"; switcher { checked <=> root.gpu-capture; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "GPU capture"; toggled(value) => { root.change("gpu-capture", value ? 1 : 0); } } }
+                            if root.gpu-capture: Label { text: "Full screen, 1080p60, MP4 or MKV"; font-size: 11px; }
+                            SectionRow { label: "Windows priority"; SwagSelect { options: ["Below normal", "Normal", "Above normal", "High"]; current-index <=> root.priority-index; selected(i) => { root.change("priority", i); } } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}

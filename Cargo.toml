@@ -1,0 +1,32 @@
+[package]
+name = "airscreen"
+version = "0.1.0"
+edition = "2024"
+description = "A compact Windows screen recorder built with Rust and SwagUI"
+
+[dependencies]
+swag-ui = { path = "../SwagUI", default-features = false }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "raw-window-handle-06", "compat-1-18"] }
+windows-capture = "=2.0.1"
+windows = { version = "=0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_Diagnostics_Debug", "Win32_Security"] }
+cpal = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+raw-window-handle = "0.6"
+
+[build-dependencies]
+embed-resource = "=3.0.12"
+slint-build = { version = "=1.19.1", features = ["experimental-module-builds"] }
+
+[dev-dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software", "compat-1-18"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
