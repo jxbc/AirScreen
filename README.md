@@ -1,5 +1,6 @@
 # Air Screen Recorder
 <img width="770" height="176" alt="image" src="https://github.com/user-attachments/assets/3cbbefdd-7398-45d6-8a9a-f503f10c6d90" />
+
 A fast, lightweight, and powerful way to capture video from your screen.
 
 I asked myself: why should I use the built-in Windows screen recorder when it only records at 30 FPS and lacks flexible settings? Why should I use NVIDIA's recording tools when they consume significantly more system resources while running in the background?
