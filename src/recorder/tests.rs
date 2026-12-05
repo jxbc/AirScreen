@@ -1,0 +1,860 @@
+use super::*;
+use super::{
+    capture::{Pixels, copy_frame},
+    encoder::{
+        EncoderOwner, PipedInput, command, run_progress, select_encoder, spawn_encoder,
+        validate_video,
+    },
+    storage::{AUDIO_FILTER, RecordingInfo, publish, session_lock},
+};
+use crate::settings::{ENCODERS, FPS};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn recording_event(session: &Session) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = session
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        match event {
+            Event::Encoder(name, detail) => println!("Encoder: {name}. {detail}"),
+            Event::Progress(_, _) | Event::Original(_, _) => {}
+            event => return event,
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn native_piped_processing_preserves_frames_and_propagates_feeder_errors() {
+    let encoder = find_encoder().unwrap();
+    for fail in [false, true] {
+        let mut decoder = command(&encoder);
+        decoder.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=16x16:rate=2",
+            "-frames:v",
+            "4",
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        let input = PipedInput {
+            decoder,
+            feed: Box::new(move |mut decoded, mut encoded, _| {
+                if fail {
+                    return Err("test feeder failure".into());
+                }
+                std::io::copy(&mut decoded, &mut encoded).map_err(|error| error.to_string())?;
+                Ok(())
+            }),
+        };
+        let mut cmd = command(&encoder);
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "bgra",
+            "-video_size",
+            "16x16",
+            "-framerate",
+            "2",
+            "-i",
+            "pipe:0",
+            "-f",
+            "null",
+            "-",
+        ]);
+        let result = run_progress(&mut cmd, None, None, None, Some(input));
+        if fail {
+            assert_eq!(result.unwrap_err(), "test feeder failure");
+        } else {
+            assert_eq!(result.unwrap(), 4);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn native_encoder_modes_keep_manual_choice_and_report_fallback() {
+    let encoder = find_encoder().unwrap();
+    let stop = AtomicBool::new(false);
+    let codecs = ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"];
+    for mode in 0..=4 {
+        let config = Config {
+            encoder: mode,
+            ..Config::default()
+        };
+        let (tx, events) = mpsc::channel();
+        let result = select_encoder(&encoder, &config, (1920, 1080), &stop, &tx, None);
+        drop(tx);
+        let reports: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Encoder(name, detail) => Some((name, detail)),
+                _ => None,
+            })
+            .collect();
+        match result {
+            Ok(codec) => {
+                if mode > 0 {
+                    assert_eq!(codec, codecs[mode - 1]);
+                }
+                let index = codecs
+                    .iter()
+                    .position(|candidate| *candidate == codec)
+                    .unwrap();
+                assert_eq!(reports.last().unwrap().0, ENCODERS[index + 1]);
+                if mode == 0 && index > 0 {
+                    assert!(reports.last().unwrap().1.contains(ENCODERS[1]));
+                }
+                println!(
+                    "{} selected {codec}: {}",
+                    ENCODERS[mode],
+                    reports.last().unwrap().1
+                );
+            }
+            Err(error) => {
+                assert!(mode > 0 || error.contains(ENCODERS[1]));
+                assert!(error.contains(ENCODERS[mode]));
+                assert!(
+                    reports
+                        .iter()
+                        .all(|(name, _)| name.starts_with("Checking "))
+                );
+                println!("{} refused without fallback: {error}", ENCODERS[mode]);
+            }
+        }
+    }
+}
+
+fn recovery_fixture(label: &str) -> (PathBuf, PathBuf, File, RecordingInfo) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/recovery-tests")
+        .join(format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+    let work = root.join(".AirScreen_test");
+    std::fs::create_dir_all(&work).unwrap();
+    let lock = session_lock(&work, true).unwrap();
+    let info = RecordingInfo::new(&Config::default());
+    std::fs::write(
+        work.join("session.json"),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("encoder.json"),
+        serde_json::to_vec(&EncoderOwner {
+            pid: std::process::id(),
+            created: 1,
+            native: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    (root, work, lock, info)
+}
+
+#[test]
+fn recovery_ignores_active_unknown_and_open_artifacts() {
+    let (root, work, lock, _) = recovery_fixture("ownership");
+    assert!(recoverable(&root).is_empty());
+    drop(lock);
+    assert_eq!(recoverable(&root), vec![work.clone()]);
+    let (lease, _) = claim(&work).unwrap();
+    assert!(Session::recover(work.clone()).is_err());
+    drop(lease);
+    let active = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(work.join("audio.pcm"))
+        .unwrap();
+    assert!(recoverable(&root).is_empty());
+    drop(active);
+    assert_eq!(recoverable(&root), vec![work.clone()]);
+    std::fs::write(work.join("session.json"), b"{}").unwrap();
+    assert!(recoverable(&root).is_empty());
+    assert!(work.join("audio.pcm").exists());
+    let unknown = root.join(".AirScreen_legacy");
+    std::fs::create_dir(&unknown).unwrap();
+    std::fs::write(unknown.join("video.mkv"), b"leave me").unwrap();
+    assert!(recoverable(&root).is_empty());
+}
+
+#[test]
+fn publishing_never_replaces_an_existing_file() {
+    let (root, work, lock, _) = recovery_fixture("collision");
+    let existing = root.join("AirScreen_test.mp4");
+    std::fs::write(&existing, b"user video").unwrap();
+    let partial = work.join("finished.mp4");
+    std::fs::write(&partial, b"recovered video").unwrap();
+    let output = publish(&work, &partial, "mp4").unwrap();
+    assert_eq!(output, root.join("AirScreen_test_1.mp4"));
+    assert_eq!(std::fs::read(existing).unwrap(), b"user video");
+    assert_eq!(std::fs::read(output).unwrap(), b"recovered video");
+    drop(lock);
+}
+
+#[test]
+#[ignore]
+fn native_recovery_preserves_failures_and_recovers_interrupted_tracks() {
+    let encoder = find_encoder().unwrap();
+    let (root, work, lock, _) = recovery_fixture("interrupted");
+    let video = work.join("video.mkv");
+    let mut child = spawn_encoder(
+        command(&encoder)
+            .args([
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x240:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+            ])
+            .arg(&video)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+        &work,
+    )
+    .unwrap();
+    thread::sleep(Duration::from_secs(7));
+    drop(lock);
+    assert!(recoverable(&root).is_empty());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(recoverable(&root), vec![work.clone()]);
+    let session = Session::recover(work.clone()).unwrap();
+    let recovered = match recording_event(&session) {
+        Event::Recovered(path, true) => path,
+        Event::Failed(error) => panic!("{error}"),
+        _ => panic!("Expected a silent recovery"),
+    };
+    validate_video(&encoder, &recovered, false).unwrap();
+    assert!(!work.exists());
+    println!("Recovered interrupted capture: {}", recovered.display());
+
+    for mode in [
+        "mux",
+        "missing",
+        "damaged",
+        "invalid-video",
+        "empty-video",
+        "preroll",
+    ] {
+        let (root, work, lock, mut info) = recovery_fixture(mode);
+        if mode == "invalid-video" || mode == "empty-video" {
+            std::fs::write(
+                work.join("video.mkv"),
+                if mode == "empty-video" {
+                    &b""[..]
+                } else {
+                    &b"broken"[..]
+                },
+            )
+            .unwrap();
+        } else {
+            let mut generate = command(&encoder);
+            generate.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x240:r=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ]);
+            if mode == "preroll" {
+                info.video_start_ms = 1067;
+                info.fps = 30;
+                std::fs::write(
+                    work.join("session.json"),
+                    serde_json::to_vec(&info).unwrap(),
+                )
+                .unwrap();
+                generate.args([
+                    "-frames:v",
+                    "92",
+                    "-bf",
+                    "0",
+                    "-force_key_frames",
+                    "expr:eq(n,32)",
+                    "-forced-idr",
+                    "1",
+                ]);
+            } else {
+                generate.args(["-t", "2"]);
+            }
+            let result = generate.arg(work.join("video.mkv")).output().unwrap();
+            assert!(result.status.success());
+        }
+        if mode == "mux" {
+            let audio = command(&encoder)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000",
+                    "-t",
+                    "2",
+                    "-ac",
+                    "2",
+                    "-f",
+                    "f32le",
+                ])
+                .arg(work.join("audio.pcm"))
+                .output()
+                .unwrap();
+            assert!(audio.status.success());
+            let mut child = command(&encoder)
+                .args(["-re", "-i"])
+                .arg(work.join("video.mkv"))
+                .args(["-c:v", "copy"])
+                .arg(work.join("finished.mp4"))
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(validate_video(&encoder, &work.join("finished.mp4"), false).is_err());
+        } else if mode == "damaged" {
+            std::fs::write(work.join("audio.pcm"), f32::NAN.to_le_bytes().repeat(2)).unwrap();
+        }
+        let original = std::fs::read(work.join("video.mkv")).unwrap();
+        let existing = root.join("AirScreen_test.mp4");
+        std::fs::write(&existing, b"user video").unwrap();
+        let result = recover(&work, &encoder, lock, info, None);
+        if mode == "invalid-video" || mode == "empty-video" {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(work.join("video.mkv")).unwrap(), original);
+            assert!(work.join("session.json").exists());
+            assert_eq!(recoverable(&root), vec![work.clone()]);
+        } else {
+            let (path, silent) = result.unwrap();
+            assert_eq!(silent, mode != "mux");
+            validate_video(&encoder, &path, !silent).unwrap();
+            if mode == "preroll" {
+                let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+                    .args([
+                        "-v",
+                        "error",
+                        "-count_frames",
+                        "-show_entries",
+                        "stream=nb_read_frames,duration",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+                assert_eq!(data["streams"][0]["nb_read_frames"], "60");
+                assert_eq!(data["streams"][0]["duration"], "2.000000");
+            }
+            assert_eq!(path, root.join("AirScreen_test_1.mp4"));
+            assert!(!work.exists());
+        }
+        assert_eq!(std::fs::read(existing).unwrap(), b"user video");
+        println!("Verified recovery case: {mode}");
+    }
+}
+
+#[test]
+#[ignore]
+fn encoded_audio_keeps_headroom_without_hard_clipping() {
+    let encoder = find_encoder().unwrap();
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/audio-check");
+    std::fs::create_dir_all(&directory).unwrap();
+    let raw = directory.join("mixed.f32");
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(&raw).unwrap());
+    for frame in 0..48000 {
+        let value = (frame as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin() as f32 * 1.6;
+        for _ in 0..2 {
+            writer.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+    writer.flush().unwrap();
+    for (codec, extension) in [("aac", "m4a"), ("libopus", "webm"), ("libmp3lame", "mp3")] {
+        let output = directory.join(format!("limited.{extension}"));
+        let encoded = command(&encoder)
+            .args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
+            .arg(&raw)
+            .args([
+                "-af",
+                AUDIO_FILTER,
+                "-t",
+                "1",
+                "-c:a",
+                codec,
+                "-b:a",
+                "192k",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        let decoded = command(&encoder)
+            .arg("-i")
+            .arg(&output)
+            .args(["-f", "f32le", "-ac", "2", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let samples: Vec<_> = decoded
+            .stdout
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let peak = samples.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.8 && peak < 1.01,
+            "{codec} peak {peak} indicates clipping or missing audio"
+        );
+        assert!(samples.len().abs_diff(96000) < 2500);
+        println!(
+            "{codec}: peak {peak:.4}, {:.3}s",
+            samples.len() as f64 / 96000.0
+        );
+    }
+}
+
+#[test]
+fn movable_crop_copies_the_selected_pixels_and_pads_edges() {
+    let source = Pixels {
+        width: 4,
+        height: 2,
+        bytes: (0..32).collect(),
+        closed: false,
+        ..Pixels::default()
+    };
+    let mut output = vec![0; 16];
+    copy_frame(&source, 3, 0, (2, 2), &mut output);
+    assert_eq!(&output[0..4], &[12, 13, 14, 15]);
+    assert_eq!(&output[4..8], &[0; 4]);
+    assert_eq!(&output[8..12], &[28, 29, 30, 31]);
+}
+
+#[test]
+fn frame_copy_replaces_stale_pixels_for_full_rows_crops_and_empty_regions() {
+    let source = Pixels {
+        width: 4,
+        height: 2,
+        bytes: (0..32).collect(),
+        ..Pixels::default()
+    };
+    let cases = [
+        (0, 0, (4, 2), (0..32).collect::<Vec<_>>()),
+        (
+            0,
+            1,
+            (4, 2),
+            [(16..32).collect::<Vec<_>>(), vec![0; 16]].concat(),
+        ),
+        (
+            1,
+            0,
+            (2, 2),
+            [(4..12).collect::<Vec<_>>(), (20..28).collect()].concat(),
+        ),
+        (4, 0, (2, 2), vec![0; 16]),
+        (0, 2, (2, 2), vec![0; 16]),
+    ];
+    for (x, y, size, expected) in cases {
+        let mut output = vec![255; size.0 as usize * size.1 as usize * 4];
+        copy_frame(&source, x, y, size, &mut output);
+        assert_eq!(output, expected, "crop {x},{y} at {size:?}");
+    }
+}
+
+#[test]
+#[ignore]
+fn native_60fps_records_a_moving_1080p_window() {
+    check_fps(3, 6);
+}
+
+#[test]
+#[ignore]
+fn native_fps_matrix_records_a_moving_1080p_window() {
+    for index in 0..FPS.len() {
+        check_fps(index, 4);
+    }
+}
+
+fn check_fps(fps_index: usize, seconds: u64) {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fps-tests");
+    let running = Arc::new(AtomicBool::new(true));
+    let active = running.clone();
+    let (tx, rx) = mpsc::channel();
+    let window_thread = thread::spawn(move || unsafe {
+        use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+        let handle = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            crate::platform::wide("STATIC").as_ptr(),
+            crate::platform::wide("AirScreen FPS test").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1920,
+            1080,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!handle.is_null());
+        ShowWindow(handle, SW_SHOWNOACTIVATE);
+        tx.send(handle as usize).unwrap();
+        let dc = GetDC(handle);
+        let mut index = 0u32;
+        let mut message = MSG::default();
+        while active.load(Ordering::Relaxed) {
+            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            let background = CreateSolidBrush(0x201010);
+            FillRect(
+                dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                background,
+            );
+            DeleteObject(background);
+            for bit in 0..16 {
+                let brush = CreateSolidBrush(if index & (1 << bit) != 0 { 0xffffff } else { 0 });
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: bit * 64,
+                        top: 64,
+                        right: bit * 64 + 64,
+                        bottom: 128,
+                    },
+                    brush,
+                );
+                DeleteObject(brush);
+            }
+            let brush = CreateSolidBrush(0x30c0f0);
+            let x = (index as i32 * 19) % 1700;
+            FillRect(
+                dc,
+                &RECT {
+                    left: x,
+                    top: 200,
+                    right: x + 200,
+                    bottom: 1000,
+                },
+                brush,
+            );
+            DeleteObject(brush);
+            GdiFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            index += 1;
+        }
+        ReleaseDC(handle, dc);
+        DestroyWindow(handle);
+        index
+    });
+    let handle = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let audio = Arc::new(AudioShared::default());
+    let session = Session::start(
+        Config {
+            output: folder,
+            source: 1,
+            fps: fps_index,
+            cursor: false,
+            timer: 0,
+            ..Config::default()
+        },
+        Target::Window(handle),
+        None,
+        Region::default(),
+        audio,
+    )
+    .unwrap();
+    let result = (|| {
+        match recording_event(&session) {
+            Event::Started => {}
+            Event::Failed(error) => return Err(error),
+            _ => return Err("Expected capture start".into()),
+        }
+        thread::sleep(Duration::from_secs(seconds));
+        session.stop.store(true, Ordering::Relaxed);
+        match recording_event(&session) {
+            Event::Finished(path) => Ok(path),
+            Event::Failed(error) => Err(error),
+            _ => Err("Expected saved recording".into()),
+        }
+    })();
+    drop(session);
+    running.store(false, Ordering::Relaxed);
+    let updates = window_thread.join().unwrap();
+    let path = result.unwrap();
+    let encoder = find_encoder().unwrap();
+    let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    std::fs::write(path.with_extension("probe.json"), &probe.stdout).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let stream = data["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .unwrap();
+    assert_eq!(stream["width"], 1920);
+    assert_eq!(stream["height"], 1080);
+    let fps = FPS[fps_index];
+    assert_eq!(stream["r_frame_rate"], format!("{fps}/1"));
+    let frames: u64 = stream["nb_read_frames"].as_str().unwrap().parse().unwrap();
+    let duration: f64 = stream["duration"].as_str().unwrap().parse().unwrap();
+    assert!((frames as f64 - duration * fps as f64).abs() < 1.1);
+    let packets = Command::new(encoder.with_file_name("ffprobe.exe"))
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts,dts,duration",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(packets.status.success());
+    let packets: serde_json::Value = serde_json::from_slice(&packets.stdout).unwrap();
+    assert_eq!(stream["time_base"], format!("1/{}", fps * 1000));
+    for (index, packet) in packets["packets"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(packet["pts"], (index * 1000) as u64);
+        assert_eq!(packet["dts"], (index * 1000) as u64);
+        assert_eq!(packet["duration"], 1000);
+    }
+    let decoded = command(&encoder)
+        .arg("-i")
+        .arg(&path)
+        .args([
+            "-an",
+            "-vf",
+            "crop=1024:64:0:64,scale=16:1:flags=area,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(decoded.status.success());
+    let ids: Vec<u16> = decoded
+        .stdout
+        .chunks_exact(16)
+        .map(|row| {
+            row.iter().enumerate().fold(0u16, |id, (bit, value)| {
+                id | (u16::from(*value > 128) << bit)
+            })
+        })
+        .collect();
+    let repeated = ids.windows(2).filter(|w| w[0] == w[1]).count();
+    std::fs::write(
+        path.with_extension("frames.json"),
+        serde_json::to_vec(&ids).unwrap(),
+    )
+    .unwrap();
+    println!(
+        "{fps} FPS result: frames={frames}, duration={duration:.3}s, burned-in duplicates={repeated}/{}, window updates={updates}, file={}",
+        ids.len(),
+        path.display()
+    );
+    validate_video(&encoder, &path, true).unwrap();
+}
+
+#[test]
+#[ignore]
+fn native_recording_saves_all_formats_with_audio_and_excludes_pause() {
+    use crate::audio::AudioEngine;
+    let (displays, _) = crate::platform::sources().unwrap();
+    let display = displays.first().unwrap();
+    let shared = Arc::new(AudioShared::default());
+    shared.tracks[0].gain.store(100, Ordering::Relaxed);
+    shared.tracks[1].gain.store(100, Ordering::Relaxed);
+    let mut audio = AudioEngine::new(shared.clone());
+    let errors = audio.reopen("", "");
+    println!("Audio setup: {errors:?}");
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/capture-tests");
+    let (ready, window_ready) = mpsc::sync_channel(1);
+    let window_thread = thread::spawn(move || unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let handle = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            crate::platform::wide("STATIC").as_ptr(),
+            crate::platform::wide("AirScreen Capture Test").as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            60,
+            60,
+            640,
+            400,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!handle.is_null());
+        ShowWindow(handle, SW_SHOWNOACTIVATE);
+        ready
+            .send((
+                handle as usize,
+                windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+            ))
+            .unwrap();
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        DestroyWindow(handle);
+    });
+    let (test_window, window_thread_id) = window_ready.recv().unwrap();
+    for format in 0..4 {
+        let config = Config {
+            output: folder.clone(),
+            format,
+            fps: 0,
+            source: 2,
+            region_preset: 0,
+            region_size: (320, 240),
+            ..Config::default()
+        };
+        let region = Arc::new(Mutex::new(Region {
+            x: display.bounds.x + 40,
+            y: display.bounds.y + 40,
+            width: 320,
+            height: 240,
+        }));
+        let session = Session::start(
+            config,
+            if format == 0 {
+                Target::Window(test_window)
+            } else {
+                Target::Display(display.monitor)
+            },
+            if format < 2 {
+                None
+            } else {
+                Some(region.clone())
+            },
+            display.bounds,
+            shared.clone(),
+        )
+        .unwrap();
+        match recording_event(&session) {
+            Event::Started => {}
+            Event::Failed(error) => panic!("{error}"),
+            _ => panic!("Unexpected event"),
+        }
+        thread::sleep(Duration::from_millis(650));
+        shared.clock.lock().unwrap().pause();
+        let paused = shared.clock.lock().unwrap().elapsed();
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(paused, shared.clock.lock().unwrap().elapsed());
+        shared.clock.lock().unwrap().resume();
+        region.lock().unwrap().x += 200;
+        thread::sleep(Duration::from_millis(650));
+        shared.clock.lock().unwrap().stop();
+        session.stop.store(true, Ordering::Relaxed);
+        match recording_event(&session) {
+            Event::Finished(path) => {
+                assert!(std::fs::metadata(&path).unwrap().len() > 1000);
+                let probe = find_encoder().unwrap().with_file_name("ffprobe.exe");
+                let result = Command::new(probe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_streams",
+                        "-show_format",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success());
+                let data: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                let streams = data["streams"].as_array().unwrap();
+                let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+                assert_eq!(video["width"], 320);
+                assert_eq!(video["height"], 240);
+                assert!(streams.iter().any(|s| s["codec_type"] == "audio"));
+                let duration: f64 = data["format"]["duration"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(
+                    (1.2..1.65).contains(&duration),
+                    "Pause leaked into video: {duration}"
+                );
+                let decoded = command(&find_encoder().unwrap())
+                    .arg("-i")
+                    .arg(&path)
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    decoded.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&decoded.stderr)
+                );
+                println!("Verified {}: {duration:.3}s", path.display());
+            }
+            Event::Failed(error) => panic!("{error}"),
+            _ => panic!("Unexpected event"),
+        }
+    }
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+            window_thread_id,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+            0,
+            0,
+        );
+    }
+    window_thread.join().unwrap();
+}

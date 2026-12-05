@@ -461,33 +461,55 @@ pub struct Keys {
 }
 
 struct HookState {
-    pressed: [bool; 256],
+    keyboard: KeyboardState,
     events: mpsc::SyncSender<Shortcut>,
 }
 
-impl HookState {
+const MODIFIER_KEYS: [(u32, [u16; 3]); 3] = [
+    (MOD_CONTROL, [VK_CONTROL, VK_LCONTROL, VK_RCONTROL]),
+    (MOD_ALT, [VK_MENU, VK_LMENU, VK_RMENU]),
+    (MOD_SHIFT, [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]),
+];
+
+struct KeyboardState {
+    pressed: [bool; 256],
+}
+
+impl KeyboardState {
+    fn is_pressed(&self, key: u16) -> bool {
+        self.pressed[usize::from(key)]
+    }
+
+    fn modifiers(&self) -> u32 {
+        let mut modifiers = 0;
+        for (mask, keys) in MODIFIER_KEYS {
+            if keys.into_iter().any(|key| self.is_pressed(key)) {
+                modifiers |= mask;
+            }
+        }
+        if self.is_pressed(VK_LWIN) || self.is_pressed(VK_RWIN) {
+            modifiers |= MOD_WIN;
+        }
+        modifiers
+    }
+
     fn key_event(&mut self, key: usize, down: bool) -> Option<Shortcut> {
-        if key >= self.pressed.len() {
+        let pressed = self.pressed.get_mut(key)?;
+        let was_down = std::mem::replace(pressed, down);
+        let virtual_key = key as u16;
+        let mut modifier = matches!(virtual_key, VK_LWIN | VK_RWIN);
+        for (_, [generic, left, right]) in MODIFIER_KEYS {
+            if virtual_key == left || virtual_key == right {
+                self.pressed[usize::from(generic)] =
+                    self.is_pressed(left) || self.is_pressed(right);
+            }
+            modifier |= [generic, left, right].contains(&virtual_key);
+        }
+        if !down || was_down || modifier {
             return None;
         }
-        let was_down = self.pressed[key];
-        self.pressed[key] = down;
-        match key {
-            0xa0 | 0xa1 => self.pressed[0x10] = self.pressed[0xa0] || self.pressed[0xa1],
-            0xa2 | 0xa3 => self.pressed[0x11] = self.pressed[0xa2] || self.pressed[0xa3],
-            0xa4 | 0xa5 => self.pressed[0x12] = self.pressed[0xa4] || self.pressed[0xa5],
-            _ => {}
-        }
-        if !down || was_down || matches!(key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5) {
-            return None;
-        }
-        let p = &self.pressed;
-        let modifiers = u32::from(p[0x11] || p[0xa2] || p[0xa3]) * 2
-            | u32::from(p[0x12] || p[0xa4] || p[0xa5])
-            | u32::from(p[0x10] || p[0xa0] || p[0xa1]) * 4
-            | u32::from(p[0x5b] || p[0x5c]) * 8;
         Some(Shortcut {
-            modifiers,
+            modifiers: self.modifiers(),
             key: key as u32,
         })
     }
@@ -496,25 +518,26 @@ impl HookState {
 thread_local! { static HOOK: RefCell<Option<HookState>> = const { RefCell::new(None) }; }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wp: usize, lp: isize) -> isize {
-    unsafe {
-        if code == HC_ACTION as i32 {
-            let key = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as usize;
-            if key < 256 {
-                HOOK.with(|hook| {
-                    if let Some(state) = hook.borrow_mut().as_mut() {
-                        let down = wp == WM_KEYDOWN as usize || wp == WM_SYSKEYDOWN as usize;
-                        if let Some(shortcut) = state.key_event(key, down) {
-                            if GetForegroundWindow() as usize != APP_WINDOW.load(Ordering::Relaxed)
-                            {
-                                let _ = state.events.try_send(shortcut);
-                            }
-                        }
-                    }
-                });
-            }
+    if code == HC_ACTION as i32 {
+        let down = match wp {
+            value if value == WM_KEYDOWN as usize || value == WM_SYSKEYDOWN as usize => Some(true),
+            value if value == WM_KEYUP as usize || value == WM_SYSKEYUP as usize => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down {
+            let key = unsafe { (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as usize };
+            HOOK.with(|hook| {
+                if let Some(state) = hook.borrow_mut().as_mut()
+                    && let Some(shortcut) = state.keyboard.key_event(key, down)
+                    && unsafe { GetForegroundWindow() } as usize
+                        != APP_WINDOW.load(Ordering::Relaxed)
+                {
+                    let _ = state.events.try_send(shortcut);
+                }
+            });
         }
-        CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
     }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
 }
 
 impl Default for Keys {
@@ -526,7 +549,9 @@ impl Default for Keys {
             PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
             HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(HookState {
-                    pressed: std::array::from_fn(|key| GetAsyncKeyState(key as i32) < 0),
+                    keyboard: KeyboardState {
+                        pressed: std::array::from_fn(|key| GetAsyncKeyState(key as i32) < 0),
+                    },
                     events: sender,
                 })
             });
@@ -609,10 +634,8 @@ mod tests {
 
     #[test]
     fn keyboard_hook_captures_ctrl_alt_and_combined_modifiers() {
-        let (events, _) = mpsc::sync_channel(1);
-        let mut state = HookState {
+        let mut state = KeyboardState {
             pressed: [false; 256],
-            events,
         };
         for (modifier, mask, key) in [(0xa2, 2, 0x31), (0xa4, 1, 0x41), (0xa3, 2, 0x70)] {
             assert_eq!(state.key_event(modifier, true), None);
@@ -648,6 +671,86 @@ mod tests {
                 key: 0x31
             })
         );
+    }
+
+    #[test]
+    fn releasing_one_modifier_side_keeps_the_other_side_active() {
+        for (left, right, mask) in [
+            (VK_LCONTROL, VK_RCONTROL, MOD_CONTROL),
+            (VK_LMENU, VK_RMENU, MOD_ALT),
+            (VK_LSHIFT, VK_RSHIFT, MOD_SHIFT),
+            (VK_LWIN, VK_RWIN, MOD_WIN),
+        ] {
+            for (first, second) in [(left, right), (right, left)] {
+                let mut state = KeyboardState {
+                    pressed: [false; 256],
+                };
+                assert_eq!(state.key_event(usize::from(first), true), None);
+                assert_eq!(state.key_event(usize::from(second), true), None);
+                assert_eq!(state.key_event(usize::from(first), false), None);
+                assert_eq!(
+                    state.key_event(usize::from(VK_F8), true),
+                    Some(Shortcut {
+                        modifiers: mask,
+                        key: u32::from(VK_F8)
+                    })
+                );
+                assert_eq!(state.key_event(usize::from(VK_F8), false), None);
+                assert_eq!(state.key_event(usize::from(second), false), None);
+                assert_eq!(
+                    state.key_event(usize::from(VK_F8), true),
+                    Some(Shortcut {
+                        modifiers: 0,
+                        key: u32::from(VK_F8)
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn initially_held_modifiers_clear_on_release_and_repeats_do_not_retrigger() {
+        let mut state = KeyboardState {
+            pressed: [false; 256],
+        };
+        for (_, [generic, left, _]) in MODIFIER_KEYS {
+            state.pressed[usize::from(generic)] = true;
+            state.pressed[usize::from(left)] = true;
+        }
+        state.pressed[usize::from(VK_RWIN)] = true;
+        assert_eq!(
+            state.key_event(usize::from(VK_F8), true),
+            Some(Shortcut {
+                modifiers: MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN,
+                key: u32::from(VK_F8)
+            })
+        );
+        assert_eq!(state.key_event(usize::from(VK_F8), true), None);
+        assert_eq!(state.key_event(usize::from(VK_F8), false), None);
+        for (_, [_, left, _]) in MODIFIER_KEYS {
+            assert_eq!(state.key_event(usize::from(left), false), None);
+        }
+        assert_eq!(state.key_event(usize::from(VK_RWIN), false), None);
+        assert_eq!(
+            state.key_event(usize::from(VK_F8), true),
+            Some(Shortcut {
+                modifiers: 0,
+                key: u32::from(VK_F8)
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_range_keys_leave_keyboard_state_unchanged() {
+        let mut state = KeyboardState {
+            pressed: [false; 256],
+        };
+        state.key_event(usize::from(VK_LCONTROL), true);
+        for key in [256, usize::MAX] {
+            assert_eq!(state.key_event(key, true), None);
+            assert_eq!(state.key_event(key, false), None);
+        }
+        assert_eq!(state.modifiers(), MOD_CONTROL);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
     collections::VecDeque,
+    io::Write,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -203,10 +205,11 @@ impl AudioShared {
         }
     }
 
-    pub fn mix(&self, first: u64, count: usize) -> Vec<f32> {
+    pub fn mix_into(&self, first: u64, count: usize, result: &mut Vec<f32>) {
         let mut mic = self.tracks[0].samples.lock().unwrap();
         let mut sound = self.tracks[1].samples.lock().unwrap();
-        let mut result = Vec::with_capacity(count * 2);
+        result.clear();
+        result.reserve(count * 2);
         for index in first..first + count as u64 {
             let a = mic.read(index);
             let b = sound.read(index);
@@ -214,6 +217,12 @@ impl AudioShared {
                 result.push(a[channel] + b[channel]);
             }
         }
+    }
+
+    #[cfg(test)]
+    fn mix(&self, first: u64, count: usize) -> Vec<f32> {
+        let mut result = Vec::with_capacity(count * 2);
+        self.mix_into(first, count, &mut result);
         result
     }
 }
@@ -424,6 +433,43 @@ fn accept(
         at,
         segment,
     );
+}
+
+pub(crate) fn write_audio(
+    path: &std::path::Path,
+    rate: u32,
+    audio: Arc<AudioShared>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut writer =
+        std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+    let mut written = 0;
+    let mut samples = Vec::with_capacity(rate as usize / 5);
+    let mut bytes = Vec::with_capacity(rate as usize / 5 * 4);
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        let elapsed = audio.clock.lock().unwrap().elapsed();
+        let available = ((if stopping {
+            elapsed
+        } else {
+            elapsed.saturating_sub(Duration::from_millis(250))
+        })
+        .as_secs_f64()
+            * rate as f64) as u64;
+        let count = available.saturating_sub(written).min(rate as u64 / 10) as usize;
+        audio.mix_into(written, count, &mut samples);
+        bytes.clear();
+        for value in &samples {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        writer.write_all(&bytes).map_err(|e| e.to_string())?;
+        written += count as u64;
+        if stopping && written >= available {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    writer.flush().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -684,6 +730,60 @@ mod tests {
                 .insert(0, &[[0.8, -0.8]], 48000);
         }
         assert_eq!(shared.mix(0, 1), [1.6, -1.6]);
+    }
+
+    #[test]
+    fn buffered_mixing_replaces_previous_samples_and_handles_empty_blocks() {
+        let shared = AudioShared::default();
+        shared.tracks[0]
+            .samples
+            .lock()
+            .unwrap()
+            .insert(0, &[[0.25, -0.5], [0.75, 0.5]], 48000);
+        let mut result = vec![9.0; 16];
+        shared.mix_into(0, 1, &mut result);
+        assert_eq!(result, [0.25, -0.5]);
+        shared.mix_into(1, 1, &mut result);
+        assert_eq!(result, [0.75, 0.5]);
+        shared.mix_into(2, 0, &mut result);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn pcm_writer_preserves_stereo_sample_order_and_drains_on_stop() {
+        let shared = Arc::new(AudioShared::default());
+        shared.tracks[0]
+            .samples
+            .lock()
+            .unwrap()
+            .insert(0, &[[0.25, -0.5]; 48], 48000);
+        shared.tracks[1]
+            .samples
+            .lock()
+            .unwrap()
+            .insert(0, &[[0.75, 0.25]; 48], 48000);
+        let started = Instant::now();
+        *shared.clock.lock().unwrap() = Clock {
+            started: Some(started),
+            stopped: Some(started + Duration::from_millis(1)),
+            ..Clock::default()
+        };
+        let folder =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/audio-tests");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!(
+            "pcm-{}-{}.f32",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        write_audio(&path, 48000, shared, Arc::new(AtomicBool::new(true))).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let samples: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(samples, [1.0, -0.25].repeat(48));
     }
 
     #[test]
