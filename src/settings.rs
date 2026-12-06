@@ -73,6 +73,7 @@ pub struct Config {
     pub recording_log: bool,
     pub interpolate: bool,
     pub smoothing_method: usize,
+    pub frame_generation_optimization: bool,
     pub last_original: Option<Clip>,
     pub resolution: usize,
     pub bitrate: u32,
@@ -107,6 +108,7 @@ impl Default for Config {
             recording_log: true,
             interpolate: false,
             smoothing_method: 0,
+            frame_generation_optimization: false,
             last_original: None,
             resolution: 0,
             bitrate: 16,
@@ -235,6 +237,10 @@ impl Config {
         }
     }
 
+    pub fn frame_generation_optimized(&self) -> bool {
+        self.interpolate && self.smoothing_method == 1 && self.frame_generation_optimization
+    }
+
     pub fn estimated_mb_per_minute(&self, source: (u32, u32)) -> f64 {
         let audio = [96, 128, 192, 256, 320][self.audio_bitrate.min(4)];
         (self.video_bitrate(source) as f64 + audio as f64 / 1000.0) * 7.5
@@ -250,10 +256,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_generation_optimization_requires_nvidia_smoothing() {
+        for (interpolate, smoothing_method, frame_generation_optimization, expected) in [
+            (true, 1, true, true),
+            (false, 1, true, false),
+            (true, 0, true, false),
+            (true, 1, false, false),
+            (false, 0, false, false),
+        ] {
+            let config = Config {
+                interpolate,
+                smoothing_method,
+                frame_generation_optimization,
+                ..Config::default()
+            };
+            assert_eq!(config.frame_generation_optimized(), expected);
+        }
+    }
+
+    #[test]
     fn compression_changes_the_recommended_bitrate_and_old_settings_keep_balanced() {
         let mut config: Config = serde_json::from_str(r#"{"fps":3,"format":0}"#).unwrap();
         assert_eq!(config.compression, 1);
         assert_eq!(config.encoder, 0);
+        assert!(!config.frame_generation_optimization);
+        config.frame_generation_optimization = true;
         config.encoder = 3;
         let balanced = config.video_bitrate((1920, 1080));
         config.compression = 0;
@@ -264,6 +291,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
         assert_eq!(restored.compression, 2);
         assert_eq!(restored.encoder, 3);
+        assert!(restored.frame_generation_optimization);
     }
 
     #[test]

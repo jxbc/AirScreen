@@ -319,8 +319,28 @@ pub(super) fn video_info(encoder: &Path, path: &Path) -> Result<(f64, (u32, u32)
     Err("Could not read the original video timing".into())
 }
 
-pub(super) fn video_options(cmd: &mut Command, codec: &str, size: (u32, u32), bitrate: u32) {
-    cmd.args(["-an", "-vf", &format!("scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1", size.0, size.1, size.0, size.1), "-c:v", codec, "-b:v", &format!("{bitrate}M"), "-pix_fmt", "yuv420p", "-bf", "0"]);
+pub(super) fn video_options(
+    cmd: &mut Command,
+    codec: &str,
+    size: (u32, u32),
+    bitrate: u32,
+    optimized: bool,
+) {
+    let scaling = if optimized {
+        "lanczos"
+    } else {
+        "fast_bilinear"
+    };
+    let pixel_format = if optimized {
+        match codec {
+            "h264_nvenc" | "libx264" | "libvpx-vp9" => "yuv444p",
+            "ffv1" => "bgr0",
+            _ => "yuv420p",
+        }
+    } else {
+        "yuv420p"
+    };
+    cmd.args(["-an", "-vf", &format!("scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={scaling},pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1", size.0, size.1, size.0, size.1), "-c:v", codec, "-b:v", &format!("{}M", if optimized { 0 } else { bitrate }), "-pix_fmt", pixel_format, "-bf", "0"]);
     match codec {
         "libx264" => {
             cmd.args([
@@ -352,6 +372,29 @@ pub(super) fn video_options(cmd: &mut Command, codec: &str, size: (u32, u32), bi
         }
         _ => {}
     }
+    if optimized {
+        match codec {
+            "h264_nvenc" => {
+                cmd.args(["-tune", "lossless", "-rc", "constqp", "-qp", "0"]);
+            }
+            "libx264" => {
+                cmd.args(["-qp", "0"]);
+            }
+            "h264_qsv" => {
+                cmd.args(["-global_quality", "1"]);
+            }
+            "h264_amf" => {
+                cmd.args(["-rc", "cqp", "-qp_i", "0", "-qp_p", "0", "-qp_b", "0"]);
+            }
+            "libvpx-vp9" => {
+                cmd.args(["-lossless", "1"]);
+            }
+            "ffv1" => {
+                cmd.args(["-g", "1"]);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn probe_encoder(
@@ -378,6 +421,7 @@ fn probe_encoder(
             codec,
             config.output_size(input),
             config.video_bitrate(input),
+            config.frame_generation_optimized(),
         );
         let mut child = cmd
             .args([
@@ -489,9 +533,14 @@ pub(super) fn select_encoder(
     if config.format == 1 || config.format == 2 {
         let (codec, name) = if config.format == 1 {
             ("libvpx-vp9", "VP9")
+        } else if config.frame_generation_optimized() {
+            ("ffv1", "CPU FFV1")
         } else {
             ("mpeg4", "MPEG-4")
         };
+        if config.frame_generation_optimized() {
+            probe_encoder(encoder, codec, config, input, stop)?;
+        }
         let _ = events.send(Event::Encoder(name.into(), String::new()));
         return Ok(codec);
     }

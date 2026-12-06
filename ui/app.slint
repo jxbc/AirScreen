@@ -1,4 +1,4 @@
-import { SwagTheme, SwagButton, SwagSelect, SwagSlider, SwagInput, SwagNumberInput, SwagTabs, switcher, SwagCheckBox, SwagChip, SwagProgress, MynaIcons } from "@swagui";
+import { SwagTheme, SwagButton, SwagSelect, SwagSlider, SwagInput, SwagNumberInput, SwagTabs, switcher, SwagCheckBox, SwagChip, SwagProgress, SwagTooltip, MynaIcons } from "@swagui";
 import { ScrollView } from "std-widgets.slint";
 
 component IconButton inherits SwagButton {
@@ -6,13 +6,17 @@ component IconButton inherits SwagButton {
     accessible-label: self.tooltip;
 }
 
-component ChoiceButton inherits SwagButton {
+component TextButton inherits SwagButton {
+    horizontal-padding: 16px;
+}
+
+component ChoiceButton inherits TextButton {
     size: small;
     height: 36px;
     api-help: false;
 }
 
-component FooterButton inherits SwagButton {
+component FooterButton inherits TextButton {
     size: small;
     kind: ghost;
     height: 28px;
@@ -60,8 +64,24 @@ component Meter inherits Rectangle {
 
 component SectionRow inherits HorizontalLayout {
     in property <string> label;
-    spacing: 24px; min-height: 44px;
-    Label { text: root.label; width: 168px; }
+    in property <string> help;
+    spacing: 20px; min-height: 44px;
+    cross-axis-alignment: center;
+    HorizontalLayout {
+        width: 224px; spacing: 4px; alignment: start;
+        cross-axis-alignment: center;
+        Label { text: root.label; horizontal-stretch: 0; }
+        if root.help != "": IconButton {
+            icon: MynaIcons.question-circle;
+            width: 24px; height: 24px; icon-size: 14px;
+            accessible-label: root.label;
+            Tooltip {
+                HorizontalLayout {
+                    SwagTooltip { width: 390px; text: root.help; }
+                }
+            }
+        }
+    }
     @children
 }
 
@@ -91,6 +111,7 @@ export component AppWindow inherits Window {
     in property <bool> can-smooth;
     in-out property <bool> interpolation-enabled;
     in-out property <int> smoothing-method;
+    in-out property <bool> frame-generation-optimization;
     in-out property <bool> gpu-capture;
     in-out property <bool> recording-log;
     in property <string> interpolation-target;
@@ -134,6 +155,7 @@ export component AppWindow inherits Window {
     in-out property <int> settings-tab;
     private property <[string]> fps-options: ["15", "30", "50", "60", "90", "120", "144", "175", "240"];
     private property <bool> locked: root.phase != 0;
+    private property <bool> frame-generation-optimized: root.interpolation-enabled && root.smoothing-method == 1 && root.frame-generation-optimization;
     callback action(string);
     callback change(string, int);
     callback text-change(string, string);
@@ -249,6 +271,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             padding-top: 17px; spacing: 14px; alignment: start;
             HorizontalLayout {
+                cross-axis-alignment: center;
                 Heading { text: root.panel == "settings" ? "Settings" : root.panel == "source" ? "Capture" : root.panel == "mic" ? "Microphone" : root.panel == "sound" ? "System audio" : root.panel == "fps" ? "Frame rate" : "Start delay"; font-size: 16px; }
                 Rectangle { horizontal-stretch: 1; }
                 IconButton { height: 24px; icon-size: 16px; icon: MynaIcons.x; tooltip: "Close panel"; clicked => { root.panel = ""; } }
@@ -269,7 +292,8 @@ export component AppWindow inherits Window {
                 spacing: 16px; alignment: start;
                 HorizontalLayout {
                     spacing: 8px; alignment: start;
-                    for name[index] in ["Full screen", "Window", "Region"] : ChoiceButton { text: name; kind: root.source-mode == index ? soft : ghost; enabled: !root.locked; clicked => { root.change("source-mode", index); } }
+                    cross-axis-alignment: center;
+                    SwagTabs { width: 340px; scale: 0.9; tabs: ["Full screen", "Window", "Region"]; current-index <=> root.source-mode; liquid: true; animated: true; api-help: false; enabled: !root.locked; selected(i) => { root.change("source-mode", i); } }
                     Rectangle { horizontal-stretch: 1; }
                     IconButton { icon: MynaIcons.refresh; tooltip: "Refresh sources"; enabled: !root.locked; clicked => { root.action("refresh-sources"); } }
                 }
@@ -280,56 +304,82 @@ export component AppWindow inherits Window {
                     SwagInput { label: "Width"; text: round(root.region-width); enabled: root.region-preset == 5; accepted(t) => { root.text-change("region-width", t); } changed has-focus => { if !self.has-focus && self.enabled { root.text-change("region-width", self.text); } } }
                     SwagInput { label: "Height"; text: round(root.region-height); enabled: root.region-preset == 5; accepted(t) => { root.text-change("region-height", t); } changed has-focus => { if !self.has-focus && self.enabled { root.text-change("region-height", self.text); } } }
                 }
-                if root.source-mode == 2: HorizontalLayout { alignment: end; spacing: 8px; SwagButton { text: "Draw region"; icon: MynaIcons.crop; size: small; kind: soft; api-help: false; clicked => { root.action("draw-region"); root.panel = ""; } } SwagButton { text: "Show frame"; size: small; kind: solid; api-help: false; clicked => { root.action("show-region"); root.panel = ""; } } }
+                if root.source-mode == 2: HorizontalLayout { alignment: end; spacing: 8px; TextButton { text: "Draw region"; icon: MynaIcons.crop; size: small; kind: soft; api-help: false; clicked => { root.action("draw-region"); root.panel = ""; } } TextButton { text: "Show frame"; size: small; kind: solid; api-help: false; clicked => { root.action("show-region"); root.panel = ""; } } }
             }
             if root.panel == "settings": VerticalLayout {
                 spacing: 18px; alignment: start;
-                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance"]; current-index <=> root.settings-tab; animated: true; api-help: false; }
-                ScrollView {
+                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance"]; current-index <=> root.settings-tab; liquid: true; animated: true; api-help: false; }
+                Rectangle {
                     height: 330px;
-                    VerticalLayout {
-                        spacing: 12px; padding-right: 10px; alignment: start;
-                        if root.settings-tab == 0: VerticalLayout {
-                            spacing: 12px;
-                            SectionRow { label: "Format"; SwagSelect { options: ["MP4", "WebM", "AVI", "MKV"]; current-index <=> root.format-index; enabled: !root.locked; selected(i) => { root.change("format", i); } } }
-                            if root.format-index == 0 || root.format-index == 3: SectionRow { label: "Encoder"; SwagSelect { options: root.encoder-options; current-index <=> root.encoder-index; enabled: !root.locked; selected(i) => { root.change("encoder", i); } } }
-                            if root.encoder-info != "": Label { text: root.encoder-info; wrap: word-wrap; font-size: 11px; }
-                            SectionRow { label: "Frame rate"; SwagSelect { options: root.fps-options; current-index <=> root.fps-index; enabled: !root.locked; selected(i) => { root.change("fps", i); } } }
-                            SectionRow { label: "Resolution"; SwagSelect { options: ["Source", "1920 × 1080", "1280 × 720", "2560 × 1440", "3840 × 2160", "1080 × 1920", "1080 × 1080"]; current-index <=> root.resolution-index; enabled: !root.locked; selected(i) => { root.change("resolution", i); } } }
-                            SectionRow { label: "Compression"; SwagSelect { options: ["Low", "Balanced", "High"]; placeholder: "Custom"; current-index: root.auto-bitrate ? root.compression-index : -1; enabled: !root.locked; selected(i) => { root.change("compression", i); } } }
-                            SectionRow { label: "Video bitrate"; SwagNumberInput { minimum: 1; maximum: 200; value <=> root.video-bitrate; enabled: !root.locked && !root.auto-bitrate; edited(v) => { root.change("bitrate", round(v)); } } Label { text: "Mbps"; } switcher { text: "Auto"; scale: 0.75; checked <=> root.auto-bitrate; enabled: !root.locked; api-help: false; toggled(value) => { root.change("auto-bitrate", value ? 1 : 0); } } }
-                            SectionRow { label: "Mouse cursor"; SwagCheckBox { text: "Show"; accessible-label: "Show cursor"; checked <=> root.capture-cursor; enabled: !root.locked; api-help: false; toggled(value) => { root.change("cursor", value ? 1 : 0); } } }
-                            SectionRow { label: "Smoothing"; switcher { checked <=> root.interpolation-enabled; scale: 0.75; accessible-label: "Smoothing"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("interpolate", value ? 1 : 0); } } }
-                            SectionRow { label: "Method"; SwagSelect { options: ["Interpolate", "Nvidia Frame Generation"]; current-index <=> root.smoothing-method; enabled: !root.locked; selected(i) => { root.change("smoothing-method", i); } } }
-                            if root.interpolation-enabled: SectionRow { label: "Target frame rate"; Label { text: root.interpolation-target; } }
+                    private property <int> active-tab: root.settings-tab;
+                    changed active-tab => { settings-scroll.content-y = 0px; }
+                    reveal-settings := Timer {
+                        running: false;
+                        interval: 1ms;
+                        triggered => {
+                            settings-scroll.content-y = min(0px, settings-scroll.visible-height - settings-scroll.content-height);
+                            self.running = false;
                         }
-                        if root.settings-tab == 1: VerticalLayout {
-                            spacing: 12px;
-                            SectionRow { label: "Audio bitrate"; SwagSelect { options: ["96 kbps", "128 kbps", "192 kbps", "256 kbps", "320 kbps"]; current-index <=> root.audio-bitrate-index; enabled: !root.locked; selected(i) => { root.change("audio-bitrate", i); } } }
-                            SectionRow { label: "Sample rate"; SwagSelect { options: root.format-index == 1 ? ["48 kHz"] : ["44.1 kHz", "48 kHz"]; current-index: root.format-index == 1 ? 0 : root.sample-rate-index; enabled: !root.locked; selected(i) => { root.change("sample-rate", root.format-index == 1 ? 1 : i); } } }
-                            SectionRow { label: "Microphone"; SwagSelect { options: root.microphones; current-index <=> root.mic-index; enabled: !root.locked; selected(i) => { root.change("mic", i); } } }
-                            SectionRow { label: "System audio"; SwagSelect { options: root.outputs; current-index <=> root.sound-index; enabled: !root.locked; selected(i) => { root.change("sound", i); } } }
-                            SectionRow { label: "Microphone volume"; SwagSlider { maximum: 200; value <=> root.mic-gain; edited(v) => { root.change("mic-gain", round(v)); } } Heading { width: 45px; text: round(root.mic-gain) + "%"; } }
-                            SectionRow { label: "System volume"; SwagSlider { maximum: 200; value <=> root.sound-gain; edited(v) => { root.change("sound-gain", round(v)); } } Heading { width: 45px; text: round(root.sound-gain) + "%"; } }
+                    }
+                    settings-scroll := ScrollView {
+                        width: parent.width; height: parent.height;
+                        horizontal-scrollbar-policy: always-off;
+                        vertical-scrollbar-policy: as-needed;
+                        VerticalLayout {
+                            spacing: 12px; padding-right: 28px; padding-bottom: 4px; alignment: start;
+                            if root.settings-tab == 0: VerticalLayout {
+                                spacing: 12px;
+                                SectionRow { label: "Format"; SwagSelect { options: ["MP4", "WebM", "AVI", "MKV"]; current-index <=> root.format-index; enabled: !root.locked; selected(i) => { root.change("format", i); } } }
+                                if root.format-index == 0 || root.format-index == 3: SectionRow { label: "Encoder"; SwagSelect { options: root.encoder-options; current-index <=> root.encoder-index; enabled: !root.locked; selected(i) => { root.change("encoder", i); } } }
+                                if root.encoder-info != "": Label { text: root.encoder-info; wrap: word-wrap; font-size: 11px; }
+                                SectionRow { label: "Frame rate"; SwagSelect { options: root.fps-options; current-index <=> root.fps-index; enabled: !root.locked; selected(i) => { root.change("fps", i); } } }
+                                SectionRow { label: "Resolution"; SwagSelect { options: ["Source", "1920 × 1080", "1280 × 720", "2560 × 1440", "3840 × 2160", "1080 × 1920", "1080 × 1080"]; current-index <=> root.resolution-index; enabled: !root.locked; selected(i) => { root.change("resolution", i); } } }
+                                SectionRow { label: "Compression"; SwagSelect { options: ["Low", "Balanced", "High"]; placeholder: "Custom"; current-index: root.auto-bitrate && !root.frame-generation-optimized ? root.compression-index : -1; enabled: !root.locked && !root.frame-generation-optimized; selected(i) => { root.change("compression", i); } } }
+                                SectionRow { label: "Video bitrate"; SwagNumberInput { minimum: 1; maximum: 200; value <=> root.video-bitrate; enabled: !root.locked && !root.auto-bitrate && !root.frame-generation-optimized; edited(v) => { root.change("bitrate", round(v)); } } Label { text: "Mbps"; } switcher { text: "Auto"; scale: 0.75; checked <=> root.auto-bitrate; enabled: !root.locked && !root.frame-generation-optimized; api-help: false; toggled(value) => { root.change("auto-bitrate", value ? 1 : 0); } } }
+                                SectionRow { label: "Mouse cursor"; SwagCheckBox { text: "Show"; tint: #355ff0; accessible-label: "Show cursor"; checked <=> root.capture-cursor; enabled: !root.locked; api-help: false; toggled(value) => { root.change("cursor", value ? 1 : 0); } } }
+                                SectionRow { label: "Smoothing"; help: "Can help make videos smoother. Choose Interpolate for CPU processing or NVIDIA Frame Generation for GPU processing."; switcher { checked <=> root.interpolation-enabled; scale: 0.75; accessible-label: "Smoothing"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("interpolate", value ? 1 : 0); if value { reveal-settings.running = true; } } } }
+                                if root.interpolation-enabled: SectionRow { label: "Method"; SwagSelect { options: ["Interpolate", "Nvidia Frame Generation"]; current-index <=> root.smoothing-method; enabled: !root.locked; selected(i) => { root.change("smoothing-method", i); if i == 1 { reveal-settings.running = true; } } } }
+                                if root.interpolation-enabled && root.smoothing-method == 1: SectionRow {
+                                    label: "Frame Generation Optimization";
+                                    help: "This option can significantly increase the size of the original file, as the original will be recorded at the highest possible quality to ensure smoother motion and avoid artifacts. For example, a 100 MB video may take up ~5 GB on your disk, plus another ~1 GB for the video with Frame Generation.";
+                                    switcher { checked <=> root.frame-generation-optimization; scale: 0.75; accessible-label: "Frame Generation Optimization"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("frame-generation-optimization", value ? 1 : 0); } }
+                                }
+                                if root.interpolation-enabled: SectionRow { label: "Target frame rate"; Label { text: root.interpolation-target; } }
+                            }
+                            if root.settings-tab == 1: VerticalLayout {
+                                spacing: 12px;
+                                SectionRow { label: "Audio bitrate"; SwagSelect { options: ["96 kbps", "128 kbps", "192 kbps", "256 kbps", "320 kbps"]; current-index <=> root.audio-bitrate-index; enabled: !root.locked; selected(i) => { root.change("audio-bitrate", i); } } }
+                                SectionRow { label: "Sample rate"; SwagSelect { options: root.format-index == 1 ? ["48 kHz"] : ["44.1 kHz", "48 kHz"]; current-index: root.format-index == 1 ? 0 : root.sample-rate-index; enabled: !root.locked; selected(i) => { root.change("sample-rate", root.format-index == 1 ? 1 : i); } } }
+                                SectionRow { label: "Microphone"; SwagSelect { options: root.microphones; current-index <=> root.mic-index; enabled: !root.locked; selected(i) => { root.change("mic", i); } } }
+                                SectionRow { label: "System audio"; SwagSelect { options: root.outputs; current-index <=> root.sound-index; enabled: !root.locked; selected(i) => { root.change("sound", i); } } }
+                                SectionRow { label: "Microphone volume"; SwagSlider { maximum: 200; value <=> root.mic-gain; edited(v) => { root.change("mic-gain", round(v)); } } Heading { width: 45px; text: round(root.mic-gain) + "%"; } }
+                                SectionRow { label: "System volume"; SwagSlider { maximum: 200; value <=> root.sound-gain; edited(v) => { root.change("sound-gain", round(v)); } } Heading { width: 45px; text: round(root.sound-gain) + "%"; } }
+                            }
+                            if root.settings-tab == 2: VerticalLayout {
+                                spacing: 12px;
+                                for name[index] in ["Start", "Stop", "Pause", "Resume"] : SectionRow { label: name; TextButton { text: root.binding-action == index ? "Press keys…" : root.bindings[index] == "" ? "Set shortcut" : root.bindings[index]; size: small; kind: root.binding-action == index ? soft : muted; api-help: false; clicked => { root.change("bind", index); } } IconButton { icon: MynaIcons.x; tooltip: "Clear shortcut"; clicked => { root.change("clear-bind", index); } } }
+                                if root.binding-action >= 0: Label { text: "Esc to cancel"; }
+                                if root.conflict != "": VerticalLayout { spacing: 8px; Heading { text: root.conflict; wrap: word-wrap; } HorizontalLayout { spacing: 8px; alignment: end; TextButton { text: "Cancel"; size: small; kind: ghost; clicked => { root.action("cancel-bind"); } } TextButton { text: "Combine"; size: small; kind: soft; clicked => { root.action("combine-bind"); } } } }
+                            }
+                            if root.settings-tab == 3: VerticalLayout {
+                                spacing: 12px;
+                                SectionRow { label: "Recording log"; switcher { checked <=> root.recording-log; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "Recording log"; toggled(value) => { root.change("recording-log", value ? 1 : 0); } } }
+                                SectionRow { label: "Language"; SwagSelect { options: ["English"]; current-index: 0; } }
+                                SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } TextButton { text: "Browse"; size: small; kind: soft; clicked => { root.action("choose-folder"); } } }
+                            }
+                            if root.settings-tab == 4: VerticalLayout {
+                                spacing: 12px;
+                                SectionRow { label: "GPU capture (preview)"; switcher { checked <=> root.gpu-capture; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "GPU capture"; toggled(value) => { root.change("gpu-capture", value ? 1 : 0); } } }
+                                if root.gpu-capture: Label { text: "Full screen, 1080p60, MP4 or MKV"; font-size: 11px; }
+                                SectionRow { label: "Windows priority"; SwagSelect { options: ["Below normal", "Normal", "Above normal", "High"]; current-index <=> root.priority-index; selected(i) => { root.change("priority", i); } } }
+                            }
                         }
-                        if root.settings-tab == 2: VerticalLayout {
-                            spacing: 12px;
-                            for name[index] in ["Start", "Stop", "Pause", "Resume"] : SectionRow { label: name; SwagButton { text: root.binding-action == index ? "Press keys…" : root.bindings[index] == "" ? "Set shortcut" : root.bindings[index]; size: small; kind: root.binding-action == index ? soft : muted; api-help: false; clicked => { root.change("bind", index); } } IconButton { icon: MynaIcons.x; tooltip: "Clear shortcut"; clicked => { root.change("clear-bind", index); } } }
-                            if root.binding-action >= 0: Label { text: "Esc to cancel"; }
-                            if root.conflict != "": VerticalLayout { spacing: 8px; Heading { text: root.conflict; wrap: word-wrap; } HorizontalLayout { spacing: 8px; alignment: end; SwagButton { text: "Cancel"; size: small; kind: ghost; clicked => { root.action("cancel-bind"); } } SwagButton { text: "Combine"; size: small; kind: soft; clicked => { root.action("combine-bind"); } } } }
-                        }
-                        if root.settings-tab == 3: VerticalLayout {
-                            spacing: 12px;
-                            SectionRow { label: "Recording log"; switcher { checked <=> root.recording-log; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "Recording log"; toggled(value) => { root.change("recording-log", value ? 1 : 0); } } }
-                            SectionRow { label: "Language"; SwagSelect { options: ["English"]; current-index: 0; } }
-                            SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } SwagButton { text: "Browse"; size: small; kind: soft; clicked => { root.action("choose-folder"); } } }
-                        }
-                        if root.settings-tab == 4: VerticalLayout {
-                            spacing: 12px;
-                            SectionRow { label: "GPU capture (preview)"; switcher { checked <=> root.gpu-capture; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "GPU capture"; toggled(value) => { root.change("gpu-capture", value ? 1 : 0); } } }
-                            if root.gpu-capture: Label { text: "Full screen, 1080p60, MP4 or MKV"; font-size: 11px; }
-                            SectionRow { label: "Windows priority"; SwagSelect { options: ["Below normal", "Normal", "Above normal", "High"]; current-index <=> root.priority-index; selected(i) => { root.change("priority", i); } } }
-                        }
+                    }
+                    Rectangle {
+                        x: 0px; y: parent.height - self.height;
+                        width: parent.width - 28px; height: 32px;
+                        background: @linear-gradient(0deg, #131419, #13141900);
+                        opacity: clamp((settings-scroll.content-height + settings-scroll.content-y - settings-scroll.visible-height) / 32px, 0, 1);
                     }
                 }
             }

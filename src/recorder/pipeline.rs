@@ -335,7 +335,13 @@ impl Recording<'_> {
             "-i",
             "pipe:0",
         ]);
-        video_options(&mut cmd, codec, output_size, bitrate);
+        video_options(
+            &mut cmd,
+            codec,
+            output_size,
+            bitrate,
+            config.frame_generation_optimized(),
+        );
         cmd.args([
             "-bf",
             "0",
@@ -529,7 +535,9 @@ impl Recording<'_> {
         let diagnostic = serde_json::json!({
             "capture_path": "BGRA", "encoder": codec, "fps": FPS[config.fps],
             "input_size": [input_size.0, input_size.1], "output_size": [output_size.0, output_size.1],
-            "bitrate_mbps": bitrate, "requested_encoder": ENCODERS[config.encoder],
+            "bitrate_mbps": if config.frame_generation_optimized() { None } else { Some(bitrate) },
+            "frame_generation_optimization": config.frame_generation_optimized(),
+            "requested_encoder": ENCODERS[config.encoder],
             "received": captured, "submitted": sent, "encoded": written,
             "repeated_inputs": repeated, "late_submissions": late_frames,
             "fresh_frame_waits": fresh_waits, "capture_adapter": capture.adapter_name(),

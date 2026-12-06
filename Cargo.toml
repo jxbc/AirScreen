@@ -1,6 +1,6 @@
 [package]
 name = "airscreen"
-version = "0.1.0"
+version = "1.3.7"
 edition = "2024"
 description = "A compact Windows screen recorder built with Rust and SwagUI"
 

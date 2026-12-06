@@ -402,6 +402,7 @@ pub(super) fn gpu_eligible(
     display: Region,
 ) -> bool {
     config.gpu_capture
+        && !config.frame_generation_optimized()
         && matches!(target, Target::Display(_))
         && config.source == 0
         && region.is_none()

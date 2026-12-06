@@ -3,7 +3,7 @@ use super::{
     capture::{Pixels, copy_frame},
     encoder::{
         EncoderOwner, PipedInput, command, run_progress, select_encoder, spawn_encoder,
-        validate_video,
+        validate_video, video_options,
     },
     storage::{AUDIO_FILTER, RecordingInfo, publish, session_lock},
 };
@@ -81,6 +81,127 @@ fn native_piped_processing_preserves_frames_and_propagates_feeder_errors() {
         } else {
             assert_eq!(result.unwrap(), 4);
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn optimized_originals_keep_lossless_frames_and_publish_all_formats() {
+    let encoder = find_encoder().unwrap();
+    for (codec, format, pixel_format) in [
+        ("h264_nvenc", 0, "yuv444p"),
+        ("libx264", 0, "yuv444p"),
+        ("libvpx-vp9", 1, "yuv444p"),
+        ("ffv1", 2, "gbrp"),
+        ("libx264", 3, "yuv444p"),
+    ] {
+        let (root, work, lock, _) = recovery_fixture(&format!("optimized-{codec}-{format}"));
+        let config = Config {
+            format,
+            frame_generation_optimization: true,
+            interpolate: true,
+            smoothing_method: 1,
+            ..Config::default()
+        };
+        let mut info = RecordingInfo::new(&config);
+        info.fps = 60;
+        info.video_start_ms = 533;
+        let mut encode = command(&encoder);
+        encode.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=256x144:rate=60,format=bgra",
+            "-frames:v",
+            "92",
+        ]);
+        video_options(
+            &mut encode,
+            codec,
+            (256, 144),
+            16,
+            config.frame_generation_optimized(),
+        );
+        let result = encode
+            .args(["-force_key_frames", "expr:eq(n,32)"])
+            .arg(work.join("video.mkv"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{codec}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reference = command(&encoder)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=256x144:rate=60,format=bgra",
+                "-frames:v",
+                "92",
+                "-pix_fmt",
+                pixel_format,
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        let decoded = command(&encoder)
+            .arg("-i")
+            .arg(work.join("video.mkv"))
+            .args(["-pix_fmt", pixel_format, "-f", "rawvideo", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(
+            decoded.stdout.len(),
+            reference.stdout.len(),
+            "{codec} frame count"
+        );
+        assert!(
+            decoded.stdout == reference.stdout,
+            "{codec} changed decoded pixels"
+        );
+        std::fs::write(work.join("audio.pcm"), vec![0; 48000 * 2 * 4]).unwrap();
+        let (tx, events) = mpsc::channel();
+        super::storage::finish_recording(
+            &config,
+            &work,
+            lock,
+            &info,
+            Recorded {
+                frames: 60,
+                failure: None,
+                diagnostic: serde_json::json!({}),
+            },
+            &encoder,
+            &tx,
+        )
+        .unwrap();
+        let output = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Finished(path) => Some(path),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            output.extension().unwrap(),
+            ["mp4", "webm", "avi", "mkv"][format]
+        );
+        assert_eq!(
+            validate_video(&encoder, &output, true).unwrap(),
+            60,
+            "{codec} preroll trimming"
+        );
+        assert!(!work.exists());
+        println!(
+            "Verified optimized {codec} format {format}: {}",
+            root.display()
+        );
     }
 }
 

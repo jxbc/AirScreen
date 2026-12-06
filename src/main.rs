@@ -137,6 +137,7 @@ impl App {
         ui.set_recording_log(c.recording_log);
         ui.set_interpolation_enabled(c.interpolate);
         ui.set_smoothing_method(c.smoothing_method as i32);
+        ui.set_frame_generation_optimization(c.frame_generation_optimization);
         ui.set_interpolation_target(format!("{} FPS (×2)", settings::FPS[c.fps] * 2).into());
         ui.set_resolution_index(c.resolution as i32);
         ui.set_priority_index(c.priority as i32);
@@ -154,7 +155,9 @@ impl App {
         ui.set_video_bitrate(c.video_bitrate(source_size) as f32);
         let estimated_size = c.estimated_mb_per_minute(source_size);
         ui.set_size_estimate(
-            if estimated_size >= 1000.0 {
+            if c.frame_generation_optimized() {
+                "Variable size".into()
+            } else if estimated_size >= 1000.0 {
                 format!("~ {:.2} GB / min", estimated_size / 1000.0)
             } else {
                 format!("~ {estimated_size:.0} MB / min")
@@ -467,6 +470,7 @@ impl App {
             "encoder" => self.config.encoder = n.min(settings::ENCODERS.len() - 1),
             "interpolate" => self.config.interpolate = n != 0,
             "smoothing-method" => self.config.smoothing_method = n.min(1),
+            "frame-generation-optimization" => self.config.frame_generation_optimization = n != 0,
             "gpu-capture" => self.config.gpu_capture = n != 0,
             "recording-log" => self.config.recording_log = n != 0,
             "timer" => self.config.timer = n.min(3),
@@ -1018,6 +1022,8 @@ mod tests {
         slint::platform::set_platform(Box::new(TestPlatform(adapter.clone(), time.clone())))
             .unwrap();
         let ui = AppWindow::new().unwrap();
+        ui.global::<swag_ui::SwagTheme>()
+            .set_accent(slint::Color::from_rgb_u8(0, 216, 120));
         ui.global::<swag_ui::SwagTheme>().set_control_height(40.0);
         ui.global::<swag_ui::SwagTheme>().set_control_radius(10.0);
         let mut app = App {
@@ -1060,6 +1066,31 @@ mod tests {
         assert_eq!(ui.get_size_estimate(), "~ 151 MB / min");
         app.change("compression", 1, &ui).unwrap();
         assert_eq!(ui.get_size_estimate(), balanced_estimate);
+        let bitrate_settings = (
+            app.config.bitrate,
+            app.config.auto_bitrate,
+            app.config.compression,
+        );
+        app.change("frame-generation-optimization", 1, &ui).unwrap();
+        assert!(ui.get_frame_generation_optimization());
+        assert_eq!(ui.get_size_estimate(), balanced_estimate);
+        app.change("interpolate", 1, &ui).unwrap();
+        assert_eq!(ui.get_size_estimate(), balanced_estimate);
+        app.change("smoothing-method", 1, &ui).unwrap();
+        assert_eq!(ui.get_size_estimate(), "Variable size");
+        app.change("frame-generation-optimization", 0, &ui).unwrap();
+        assert!(!ui.get_frame_generation_optimization());
+        assert_eq!(ui.get_size_estimate(), balanced_estimate);
+        assert_eq!(
+            (
+                app.config.bitrate,
+                app.config.auto_bitrate,
+                app.config.compression
+            ),
+            bitrate_settings
+        );
+        app.change("interpolate", 0, &ui).unwrap();
+        app.change("smoothing-method", 0, &ui).unwrap();
         let old = app.config.shortcuts;
         let new = Shortcut {
             modifiers: 2,
@@ -1211,7 +1242,7 @@ mod tests {
                     });
             }
         };
-        click(245.0, 291.0);
+        click(300.0, 291.0);
         assert_eq!(app.borrow().binding, Some(0));
         chord('\u{11}', "2");
         assert_eq!(
@@ -1222,12 +1253,12 @@ mod tests {
             })
         );
         assert_eq!(app.borrow().binding, None);
-        click(245.0, 403.0);
+        click(300.0, 403.0);
         assert_eq!(app.borrow().binding, Some(2));
         chord('\u{12}', "p");
         assert_eq!(app.borrow().config.shortcuts[2], Some(alt_p));
         assert_eq!(app.borrow().binding, None);
-        click(245.0, 291.0);
+        click(300.0, 291.0);
         chord('\u{11}', "1");
         assert!(app.borrow().pending.is_some());
         app.borrow_mut().action("combine-bind", &ui).unwrap();
@@ -1250,6 +1281,9 @@ mod tests {
             ("audio", "settings", 1, 650),
             ("shortcuts", "settings", 2, 650),
             ("general", "settings", 3, 650),
+            ("performance", "settings", 4, 650),
+            ("capture-full", "source", 0, 350),
+            ("capture-window", "source", 0, 350),
             ("capture", "source", 0, 500),
             ("microphone", "mic", 0, 370),
             ("fps", "fps", 0, 280),
@@ -1261,6 +1295,14 @@ mod tests {
             ("encoder-ready", "settings", 0, 650),
             ("encoder-error", "settings", 0, 650),
             ("diagnostics", "", 0, 164),
+            ("smoothing-off", "settings", 0, 650),
+            ("smoothing-cpu", "settings", 0, 650),
+            ("smoothing-tooltip", "settings", 0, 650),
+            ("smoothing-revealed", "settings", 0, 650),
+            ("frame-generation", "settings", 0, 650),
+            ("frame-generation-tooltip", "settings", 0, 650),
+            ("settings-motion", "settings", 0, 650),
+            ("capture-motion", "source", 0, 350),
         ] {
             ui.set_encoder_name(
                 if name == "encoder-ready" || name == "diagnostics" {
@@ -1295,9 +1337,31 @@ mod tests {
                 }
                 .into(),
             );
-            ui.set_source_mode(if panel == "source" { 2 } else { 0 });
+            ui.set_source_mode(match name {
+                "capture" => 2,
+                "capture-window" => 1,
+                _ => 0,
+            });
             ui.set_panel(panel.into());
             ui.set_settings_tab(tab);
+            if name.starts_with("frame-generation") {
+                for (setting, value) in [
+                    ("interpolate", 1),
+                    ("smoothing-method", 1),
+                    ("frame-generation-optimization", 1),
+                ] {
+                    app.borrow_mut().change(setting, value, &ui).unwrap();
+                }
+            } else if name.starts_with("smoothing") {
+                app.borrow_mut().change("smoothing-method", 0, &ui).unwrap();
+                app.borrow_mut()
+                    .change(
+                        "interpolate",
+                        i32::from(name != "smoothing-off" && name != "smoothing-revealed"),
+                        &ui,
+                    )
+                    .unwrap();
+            }
             adapter.set_size(slint::PhysicalSize::new(760, height));
             ui.show().unwrap();
             ui.window()
@@ -1312,6 +1376,75 @@ mod tests {
             adapter.draw_if_needed(|renderer| {
                 renderer.render(pixels.make_mut_slice(), 760);
             });
+            if name.starts_with("frame-generation") || name.starts_with("smoothing") {
+                ui.window()
+                    .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                        position: slint::LogicalPosition::new(450.0, 450.0),
+                        delta_x: 0.0,
+                        delta_y: -2000.0,
+                    });
+                if name == "frame-generation" {
+                    click(291.0, 525.0);
+                    assert!(!app.borrow().config.frame_generation_optimization);
+                    click(291.0, 525.0);
+                    assert!(app.borrow().config.frame_generation_optimization);
+                }
+                if name == "frame-generation-tooltip" || name == "smoothing-tooltip" {
+                    ui.window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                            position: if name == "frame-generation-tooltip" {
+                                slint::LogicalPosition::new(210.0, 525.0)
+                            } else {
+                                slint::LogicalPosition::new(89.0, 469.0)
+                            },
+                        });
+                }
+                if name == "smoothing-revealed" {
+                    click(291.0, 580.0);
+                    assert!(app.borrow().config.interpolate);
+                    assert_eq!(app.borrow().config.smoothing_method, 0);
+                }
+                slint::platform::update_timers_and_animations();
+                time.set(time.get() + Duration::from_millis(1500));
+                slint::platform::update_timers_and_animations();
+                adapter.request_redraw();
+                adapter.draw_if_needed(|renderer| {
+                    renderer.render(pixels.make_mut_slice(), 760);
+                });
+            }
+            if name == "settings-motion" || name == "capture-motion" {
+                let before = pixels.as_bytes().to_vec();
+                if name == "settings-motion" {
+                    click(240.0, 239.0);
+                    assert_eq!(ui.get_settings_tab(), 1);
+                } else {
+                    click(185.0, 237.0);
+                    assert_eq!(ui.get_source_mode(), 1);
+                    assert_eq!(app.borrow().config.source, 1);
+                }
+                slint::platform::update_timers_and_animations();
+                time.set(time.get() + Duration::from_millis(80));
+                slint::platform::update_timers_and_animations();
+                adapter.request_redraw();
+                adapter.draw_if_needed(|renderer| {
+                    renderer.render(pixels.make_mut_slice(), 760);
+                });
+                assert_ne!(pixels.as_bytes(), before.as_slice());
+                let moving = pixels.as_bytes().to_vec();
+                time.set(time.get() + Duration::from_millis(240));
+                slint::platform::update_timers_and_animations();
+                let mut settled = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(760, height);
+                adapter.request_redraw();
+                adapter.draw_if_needed(|renderer| {
+                    renderer.render(settled.make_mut_slice(), 760);
+                });
+                let header = 219 * 760 * 3..259 * 760 * 3;
+                assert_ne!(
+                    &moving[header.clone()],
+                    &settled.as_bytes()[header],
+                    "{name} indicator must animate"
+                );
+            }
             image::save_buffer(
                 directory.join(format!("{name}.png")),
                 pixels.as_bytes(),
