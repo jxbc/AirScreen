@@ -108,7 +108,17 @@ fn capture_device(
                     Err(error) => return Err(error),
                 }
             }
-            candidates.push((!owns_monitor, adapter));
+            let priority = if selection == 0 {
+                match desc.VendorId {
+                    0x10de => 0,
+                    0x8086 => 1,
+                    0x1002 => 2,
+                    _ => 3,
+                }
+            } else {
+                0
+            };
+            candidates.push(((priority, !owns_monitor), adapter));
         }
         candidates.sort_by_key(|(other, _)| *other);
         let mut failure = windows::core::Error::new(
@@ -413,6 +423,11 @@ impl GpuFrame {
 
     pub fn update(&self, frame: &Frame) {
         unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            self.texture.GetDesc(&mut desc);
+            if desc.Width != frame.width() || desc.Height != frame.height() {
+                return;
+            }
             self.context
                 .CopyResource(&self.texture, frame.as_raw_texture())
         }
@@ -472,6 +487,9 @@ pub struct Encoder {
     processor: ID3D11VideoProcessor,
     input_view: ID3D11VideoProcessorInputView,
     stream: u32,
+    pub input_size: (u32, u32),
+    pub output_size: (u32, u32),
+    fps: u32,
     pub name: String,
     pub label: &'static str,
     _runtime: Runtime,
@@ -486,13 +504,21 @@ fn attributes() -> windows::core::Result<IMFAttributes> {
         .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED))
 }
 
-fn video_type(subtype: &GUID, bitrate: Option<u32>) -> windows::core::Result<IMFMediaType> {
+fn video_type(
+    subtype: &GUID,
+    size: (u32, u32),
+    fps: u32,
+    bitrate: Option<u32>,
+) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let value = MFCreateMediaType()?;
         value.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         value.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-        value.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)?;
-        value.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+        value.SetUINT64(
+            &MF_MT_FRAME_SIZE,
+            (u64::from(size.0) << 32) | u64::from(size.1),
+        )?;
+        value.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
         value.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         value.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         value.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -501,7 +527,26 @@ fn video_type(subtype: &GUID, bitrate: Option<u32>) -> windows::core::Result<IMF
         value.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         if let Some(bitrate) = bitrate {
             value.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            value.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+            value.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
+            let blocks = u64::from(size.0.div_ceil(16)) * u64::from(size.1.div_ceil(16));
+            let rate = blocks * u64::from(fps);
+            let level = [
+                (41, 8192, 245760, 62_500_000),
+                (42, 8704, 522240, 62_500_000),
+                (50, 22080, 589824, 168_750_000),
+                (51, 36864, 983040, 300_000_000),
+                (52, 36864, 2073600, 300_000_000),
+                (60, 139264, 4177920, 300_000_000),
+                (61, 139264, 8355840, 600_000_000),
+                (62, 139264, 16711680, 1_000_000_000),
+            ]
+            .into_iter()
+            .find(|(_, max_blocks, max_rate, max_bitrate)| {
+                blocks <= *max_blocks && rate <= *max_rate && bitrate <= *max_bitrate
+            })
+            .map(|(level, _, _, _)| level)
+            .unwrap_or(62);
+            value.SetUINT32(&MF_MT_MPEG2_LEVEL, level)?;
         }
         Ok(value)
     }
@@ -579,7 +624,7 @@ impl Hardware {
                 .ActivateObject()
                 .map_err(|e| windows::core::Error::new(e.code(), format!("MFT activation: {e}")))?;
             let attrs = transform.GetAttributes()?;
-            if attribute_text(&attrs, &MFT_ENUM_HARDWARE_URL_Attribute)?.is_empty()
+            if attribute_text(&activation, &MFT_ENUM_HARDWARE_URL_Attribute)?.is_empty()
                 || attrs.GetUINT32(&MF_TRANSFORM_ASYNC)? == 0
                 || attrs.GetUINT32(&MF_SA_D3D11_AWARE)? == 0
             {
@@ -648,7 +693,9 @@ impl Hardware {
                 match result {
                     Ok(()) => {
                         if let Some(sample) = sample {
-                            writer.WriteSample(stream, &sample)?;
+                            writer.WriteSample(stream, &sample).map_err(|e| {
+                                windows::core::Error::new(e.code(), format!("MP4 sample: {e}"))
+                            })?;
                             self.encoded += 1;
                         }
                         return Ok(());
@@ -658,7 +705,15 @@ impl Hardware {
                         self.transform.SetOutputType(0, &media_type, 0)?;
                         writer.SetInputMediaType(stream, &media_type, None)?;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(windows::core::Error::new(
+                            error.code(),
+                            format!(
+                                "MFT output sample (flags={}, bytes={}): {error}",
+                                info.dwFlags, info.cbSize
+                            ),
+                        ));
+                    }
                 }
             }
             Err(windows::core::Error::new(
@@ -676,7 +731,12 @@ impl Hardware {
                     Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                event.GetStatus()?.ok()?;
+                event.GetStatus()?.ok().map_err(|e| {
+                    windows::core::Error::new(
+                        e.code(),
+                        format!("MFT event {}: {e}", event.GetType().unwrap_or_default()),
+                    )
+                })?;
                 match event.GetType()? {
                     value if value == METransformNeedInput.0 as u32 => self.ready += 1,
                     value if value == METransformHaveOutput.0 as u32 => {
@@ -707,6 +767,8 @@ impl Encoder {
         path: &Path,
         bitrate: u32,
         selection: usize,
+        output_size: (u32, u32),
+        fps: u32,
     ) -> Result<Self, String> {
         let runtime = Runtime::new().map_err(|e| format!("Media Foundation startup: {e}"))?;
         let mut stage = "D3D11 adapter";
@@ -731,20 +793,23 @@ impl Encoder {
             stage = "D3D11 video interfaces";
             let video_device: ID3D11VideoDevice = frame.device.cast()?;
             let video_context: ID3D11VideoContext = frame.context.cast()?;
+            let mut texture_desc = D3D11_TEXTURE2D_DESC::default();
+            frame.texture.GetDesc(&mut texture_desc);
+            let input_size = (texture_desc.Width, texture_desc.Height);
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: fps,
                     Denominator: 1,
                 },
-                InputWidth: 1920,
-                InputHeight: 1080,
+                InputWidth: input_size.0,
+                InputHeight: input_size.1,
                 OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
+                    Numerator: fps,
                     Denominator: 1,
                 },
-                OutputWidth: 1920,
-                OutputHeight: 1080,
+                OutputWidth: output_size.0,
+                OutputHeight: output_size.1,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             stage = "D3D11 video processor enumerator";
@@ -757,6 +822,32 @@ impl Encoder {
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            let scale = (output_size.0 as f64 / input_size.0 as f64)
+                .min(output_size.1 as f64 / input_size.1 as f64);
+            let width = crate::settings::even((input_size.0 as f64 * scale).floor() as u32)
+                .min(output_size.0);
+            let height = crate::settings::even((input_size.1 as f64 * scale).floor() as u32)
+                .min(output_size.1);
+            let left = ((output_size.0 - width) / 2) as i32;
+            let top = ((output_size.1 - height) / 2) as i32;
+            let destination = windows::Win32::Foundation::RECT {
+                left,
+                top,
+                right: left + width as i32,
+                bottom: top + height as i32,
+            };
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&destination));
+            let background = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    YCbCr: D3D11_VIDEO_COLOR_YCbCrA {
+                        Y: 0.0,
+                        Cb: 0.5,
+                        Cr: 0.5,
+                        A: 1.0,
+                    },
+                },
+            };
+            video_context.VideoProcessorSetOutputBackgroundColor(&processor, true, &background);
             stage = "D3D11 color space";
             let colors: ID3D11VideoContext1 = video_context.cast()?;
             colors.VideoProcessorSetStreamColorSpace1(
@@ -792,15 +883,12 @@ impl Encoder {
             stage = "DXGI device registration";
             manager.ResetDevice(&frame.device, token)?;
             stage = "NV12 input type";
-            let input_type = video_type(&MFVideoFormat_NV12, None)?;
+            let input_type = video_type(&MFVideoFormat_NV12, output_size, fps, None)?;
             stage = "H.264 output type";
-            let output_type = video_type(&MFVideoFormat_H264, Some(bitrate))?;
+            let output_type = video_type(&MFVideoFormat_H264, output_size, fps, Some(bitrate))?;
             stage = "Hardware encoder discovery";
             let hardware = activate_hardware(adapter.AdapterLuid)?;
-            let name = attribute_text(
-                &hardware.transform.GetAttributes()?,
-                &MFT_FRIENDLY_NAME_Attribute,
-            )?;
+            let name = attribute_text(&hardware.activation, &MFT_FRIENDLY_NAME_Attribute)?;
             stage = "Hardware encoder device manager";
             hardware
                 .transform
@@ -812,7 +900,7 @@ impl Encoder {
             stage = "Hardware codec interface";
             let codec: ICodecAPI = hardware.transform.cast()?;
             stage = "H.264 GOP size";
-            codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(60u32))?;
+            codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps))?;
             stage = "H.264 B-frame count";
             codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32))?;
             stage = "H.264 keyframe request";
@@ -878,6 +966,9 @@ impl Encoder {
                 processor,
                 input_view,
                 stream,
+                input_size,
+                output_size,
+                fps,
                 name,
                 label: match adapter.VendorId {
                     0x10de => "GPU NVIDIA",
@@ -916,7 +1007,7 @@ impl Encoder {
             let texture = ID3D11Texture2D::from_raw(raw);
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
-            if desc.Format != DXGI_FORMAT_NV12 || desc.Width != 1920 || desc.Height != 1080 {
+            if desc.Format != DXGI_FORMAT_NV12 || (desc.Width, desc.Height) != self.output_size {
                 return Err(windows::core::Error::new(
                     windows::Win32::Foundation::E_FAIL,
                     "GPU sample has an unexpected format",
@@ -982,8 +1073,8 @@ impl Encoder {
             thread::sleep(Duration::from_millis(1));
         }
         (|| unsafe {
-            let at = (index as u128 * 10_000_000 / 60) as i64;
-            let next = ((index as u128 + 1) * 10_000_000 / 60) as i64;
+            let at = (index as u128 * 10_000_000 / u128::from(self.fps)) as i64;
+            let next = ((index as u128 + 1) * 10_000_000 / u128::from(self.fps)) as i64;
             sample.SetSampleTime(at)?;
             sample.SetSampleDuration(next - at)?;
             let mut hardware = self.hardware.borrow_mut();

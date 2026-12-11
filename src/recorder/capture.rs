@@ -1,7 +1,4 @@
-use crate::{
-    platform::Region,
-    settings::{Config, FPS},
-};
+use crate::{platform::Region, settings::Config};
 use std::{
     sync::{
         Arc, Mutex,
@@ -244,10 +241,7 @@ impl GraphicsCaptureApiHandler for Capture {
         {
             let mut pixels = self.pixels.lock().unwrap();
             if pixels.gpu_requested {
-                if width != 1920 || height != 1080 {
-                    pixels.gpu_error = Some("GPU capture requires a 1920 × 1080 display".into());
-                    pixels.gpu_requested = false;
-                } else if let Some(gpu) = &pixels.gpu {
+                if let Some(gpu) = &pixels.gpu {
                     gpu.update(frame);
                     pixels.published(width, height);
                     return Ok(());
@@ -406,9 +400,8 @@ pub(super) fn gpu_eligible(
         && matches!(target, Target::Display(_))
         && config.source == 0
         && region.is_none()
-        && (display.width, display.height) == (1920, 1080)
-        && config.output_size((display.width, display.height)) == (1920, 1080)
-        && FPS[config.fps] == 60
+        && display.width >= 2
+        && display.height >= 2
         && matches!(config.format, 0 | 3)
         && config.encoder != 4
 }

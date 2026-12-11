@@ -324,14 +324,16 @@ pub(super) fn video_options(
     codec: &str,
     size: (u32, u32),
     bitrate: u32,
-    optimized: bool,
+    config: &Config,
 ) {
-    let scaling = if optimized {
+    let quality = config.recording_quality();
+    let lossless = config.frame_generation_lossless();
+    let scaling = if quality.is_some() || lossless {
         "lanczos"
     } else {
         "fast_bilinear"
     };
-    let pixel_format = if optimized {
+    let pixel_format = if lossless || (quality.is_some() && !config.frame_generation_optimized()) {
         match codec {
             "h264_nvenc" | "libx264" | "libvpx-vp9" => "yuv444p",
             "ffv1" => "bgr0",
@@ -340,12 +342,16 @@ pub(super) fn video_options(
     } else {
         "yuv420p"
     };
-    cmd.args(["-an", "-vf", &format!("scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={scaling},pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1", size.0, size.1, size.0, size.1), "-c:v", codec, "-b:v", &format!("{}M", if optimized { 0 } else { bitrate }), "-pix_fmt", pixel_format, "-bf", "0"]);
+    cmd.args(["-an", "-vf", &format!("scale={}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags={scaling},pad={}:{}:(ow-iw)/2:(oh-ih)/2,setsar=1", size.0, size.1, size.0, size.1), "-c:v", codec, "-b:v", &format!("{}M", if quality.is_some() || lossless { 0 } else { bitrate }), "-pix_fmt", pixel_format, "-bf", "0"]);
     match codec {
         "libx264" => {
             cmd.args([
                 "-preset",
-                "ultrafast",
+                if quality.is_some() {
+                    "veryfast"
+                } else {
+                    "ultrafast"
+                },
                 "-tune",
                 "zerolatency",
                 "-forced-idr",
@@ -372,7 +378,7 @@ pub(super) fn video_options(
         }
         _ => {}
     }
-    if optimized {
+    if lossless {
         match codec {
             "h264_nvenc" => {
                 cmd.args(["-tune", "lossless", "-rc", "constqp", "-qp", "0"]);
@@ -391,6 +397,36 @@ pub(super) fn video_options(
             }
             "ffv1" => {
                 cmd.args(["-g", "1"]);
+            }
+            _ => {}
+        }
+    } else if let Some(quality) = quality {
+        let quality = quality.to_string();
+        match codec {
+            "h264_nvenc" => {
+                cmd.args(["-preset", "p4", "-tune", "hq"]);
+                if config.frame_generation_optimized() {
+                    cmd.args(["-rc", "vbr", "-cq", &quality]);
+                } else {
+                    cmd.args(["-rc", "constqp", "-qp", &quality]);
+                }
+            }
+            "libx264" => {
+                cmd.args(["-crf", &quality]);
+            }
+            "h264_qsv" => {
+                cmd.args(["-global_quality", &quality]);
+            }
+            "h264_amf" => {
+                cmd.args([
+                    "-rc", "cqp", "-qp_i", &quality, "-qp_p", &quality, "-qp_b", &quality,
+                ]);
+            }
+            "libvpx-vp9" => {
+                cmd.args(["-crf", &quality]);
+            }
+            "mpeg4" => {
+                cmd.args(["-q:v", "2"]);
             }
             _ => {}
         }
@@ -421,7 +457,7 @@ fn probe_encoder(
             codec,
             config.output_size(input),
             config.video_bitrate(input),
-            config.frame_generation_optimized(),
+            config,
         );
         let mut child = cmd
             .args([
@@ -533,7 +569,7 @@ pub(super) fn select_encoder(
     if config.format == 1 || config.format == 2 {
         let (codec, name) = if config.format == 1 {
             ("libvpx-vp9", "VP9")
-        } else if config.frame_generation_optimized() {
+        } else if config.frame_generation_lossless() {
             ("ffv1", "CPU FFV1")
         } else {
             ("mpeg4", "MPEG-4")

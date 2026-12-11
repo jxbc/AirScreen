@@ -115,6 +115,8 @@ pub(super) fn record(
                 &gpu_video,
                 bitrate * 1_000_000,
                 config.encoder,
+                config.output_size(input_size),
+                FPS[config.fps],
                 &stop,
             );
             if stop.load(Ordering::Relaxed) {
@@ -207,6 +209,8 @@ fn prepare_gpu(
     path: &Path,
     bitrate: u32,
     selection: usize,
+    output_size: (u32, u32),
+    fps: u32,
     stop: &AtomicBool,
 ) -> Result<crate::gpu::Encoder, String> {
     let gpu = {
@@ -216,6 +220,8 @@ fn prepare_gpu(
             path,
             bitrate,
             selection,
+            output_size,
+            fps,
         )?
     };
     for index in 0..WARMUP_FRAMES {
@@ -335,13 +341,7 @@ impl Recording<'_> {
             "-i",
             "pipe:0",
         ]);
-        video_options(
-            &mut cmd,
-            codec,
-            output_size,
-            bitrate,
-            config.frame_generation_optimized(),
-        );
+        video_options(&mut cmd, codec, output_size, bitrate, config);
         cmd.args([
             "-bf",
             "0",
@@ -594,7 +594,7 @@ impl Recording<'_> {
                 audio.clock.lock().unwrap().stop();
             }
             let elapsed = audio.clock.lock().unwrap().elapsed();
-            let expected = ((elapsed.as_secs_f64() * 60.0).ceil() as u64).max(1);
+            let expected = ((elapsed.as_secs_f64() * info.fps as f64).ceil() as u64).max(1);
             if sent < expected {
                 late_frames += u64::from(expected.saturating_sub(sent) > 1);
                 let result = (|| {
@@ -606,13 +606,15 @@ impl Recording<'_> {
                             fresh_waits += 1;
                             ready.reset();
                             drop(p);
-                            pacer.wait_ready(&ready, Duration::from_millis(4));
+                            pacer.wait_ready(
+                                &ready,
+                                Duration::from_secs_f64(0.25 / info.fps as f64),
+                            );
                             p = pixels.lock().unwrap();
                         }
                         if p.closed
                             || capture.is_finished()
-                            || p.width != 1920
-                            || p.height != 1080
+                            || (p.width, p.height) != gpu.input_size
                             || !p.gpu_requested
                         {
                             return Err(
@@ -627,14 +629,10 @@ impl Recording<'_> {
                 })();
                 match result {
                     Ok(sequence) => {
-                        max_lateness = max_lateness.max(
-                            audio
-                                .clock
-                                .lock()
-                                .unwrap()
-                                .elapsed()
-                                .saturating_sub(Duration::from_secs_f64(sent as f64 / 60.0)),
-                        );
+                        max_lateness =
+                            max_lateness.max(audio.clock.lock().unwrap().elapsed().saturating_sub(
+                                Duration::from_secs_f64(sent as f64 / info.fps as f64),
+                            ));
                         repeated += u64::from(last_sequence == sequence);
                         last_sequence = sequence;
                         sent += 1;
@@ -647,7 +645,7 @@ impl Recording<'_> {
             } else if stopping {
                 break;
             } else {
-                pacer.wait(elapsed, sent, 60);
+                pacer.wait(elapsed, sent, info.fps);
             }
         }
         stop.store(true, Ordering::Relaxed);
@@ -670,8 +668,8 @@ impl Recording<'_> {
             })?
             .saturating_sub(WARMUP_FRAMES);
         let diagnostic = serde_json::json!({
-            "capture_path": "D3D11", "encoder": gpu.name, "fps": 60,
-            "input_size": [1920, 1080], "output_size": [1920, 1080],
+            "capture_path": "D3D11", "encoder": gpu.name, "fps": info.fps,
+            "input_size": gpu.input_size, "output_size": gpu.output_size,
             "received": captured, "submitted": sent, "encoded": written,
             "repeated_inputs": repeated, "late_submissions": late_frames,
             "fresh_frame_waits": fresh_waits, "capture_adapter": capture.adapter_name(),

@@ -112,6 +112,7 @@ export component AppWindow inherits Window {
     in-out property <bool> interpolation-enabled;
     in-out property <int> smoothing-method;
     in-out property <bool> frame-generation-optimization;
+    in-out property <int> frame-generation-quality;
     in-out property <bool> gpu-capture;
     in-out property <bool> recording-log;
     in property <string> interpolation-target;
@@ -341,8 +342,9 @@ export component AppWindow inherits Window {
                                 if root.interpolation-enabled: SectionRow { label: "Method"; SwagSelect { options: ["Interpolate", "Nvidia Frame Generation"]; current-index <=> root.smoothing-method; enabled: !root.locked; selected(i) => { root.change("smoothing-method", i); if i == 1 { reveal-settings.running = true; } } } }
                                 if root.interpolation-enabled && root.smoothing-method == 1: SectionRow {
                                     label: "Frame Generation Optimization";
-                                    help: "This option can significantly increase the size of the original file, as the original will be recorded at the highest possible quality to ensure smoother motion and avoid artifacts. For example, a 100 MB video may take up ~5 GB on your disk, plus another ~1 GB for the video with Frame Generation.";
+                                    help: "Keeps more detail for Frame Generation. Original files may be larger.";
                                     switcher { checked <=> root.frame-generation-optimization; scale: 0.75; accessible-label: "Frame Generation Optimization"; enabled: !root.locked; api-help: false; toggled(value) => { root.change("frame-generation-optimization", value ? 1 : 0); } }
+                                    SwagSelect { width: 160px; options: ["Lossless", "Compact"]; current-index <=> root.frame-generation-quality; enabled: !root.locked && root.frame-generation-optimized; selected(i) => { root.change("frame-generation-quality", i); } }
                                 }
                                 if root.interpolation-enabled: SectionRow { label: "Target frame rate"; Label { text: root.interpolation-target; } }
                             }
@@ -370,7 +372,7 @@ export component AppWindow inherits Window {
                             if root.settings-tab == 4: VerticalLayout {
                                 spacing: 12px;
                                 SectionRow { label: "GPU capture (preview)"; switcher { checked <=> root.gpu-capture; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "GPU capture"; toggled(value) => { root.change("gpu-capture", value ? 1 : 0); } } }
-                                if root.gpu-capture: Label { text: "Full screen, 1080p60, MP4 or MKV"; font-size: 11px; }
+                                if root.gpu-capture: Label { text: "Full screen, MP4 or MKV"; font-size: 11px; }
                                 SectionRow { label: "Windows priority"; SwagSelect { options: ["Below normal", "Normal", "Above normal", "High"]; current-index <=> root.priority-index; selected(i) => { root.change("priority", i); } } }
                             }
                         }

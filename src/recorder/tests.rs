@@ -115,13 +115,7 @@ fn optimized_originals_keep_lossless_frames_and_publish_all_formats() {
             "-frames:v",
             "92",
         ]);
-        video_options(
-            &mut encode,
-            codec,
-            (256, 144),
-            16,
-            config.frame_generation_optimized(),
-        );
+        video_options(&mut encode, codec, (256, 144), 16, &config);
         let result = encode
             .args(["-force_key_frames", "expr:eq(n,32)"])
             .arg(work.join("video.mkv"))
@@ -202,6 +196,379 @@ fn optimized_originals_keep_lossless_frames_and_publish_all_formats() {
             "Verified optimized {codec} format {format}: {}",
             root.display()
         );
+    }
+}
+
+#[test]
+#[ignore]
+fn compact_originals_reduce_size_and_keep_detail() {
+    let encoder = find_encoder().unwrap();
+    let source = "testsrc2=size=640x360:rate=30,format=bgra,drawgrid=width=16:height=16:thickness=1:color=red";
+    for codec in ["h264_nvenc", "libx264", "libvpx-vp9", "mpeg4"] {
+        let (root, _, lock, _) = recovery_fixture(&format!("compact-{codec}"));
+        let mut sizes = Vec::new();
+        for mode in [0, 1] {
+            let config = Config {
+                interpolate: true,
+                smoothing_method: 1,
+                frame_generation_optimization: true,
+                frame_generation_quality: mode,
+                ..Config::default()
+            };
+            let path = root.join(format!("{mode}.mkv"));
+            let selected = if codec == "mpeg4" && mode == 0 {
+                "ffv1"
+            } else {
+                codec
+            };
+            let mut cmd = command(&encoder);
+            cmd.args(["-f", "lavfi", "-i", source, "-frames:v", "60"]);
+            video_options(&mut cmd, selected, (640, 360), 16, &config);
+            let output = cmd.arg(&path).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{selected}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(validate_video(&encoder, &path, false).unwrap(), 60);
+            sizes.push(std::fs::metadata(&path).unwrap().len());
+        }
+        let output = Command::new(&encoder)
+            .args(["-hide_banner", "-f", "lavfi", "-i", source, "-i"])
+            .arg(root.join("1.mkv"))
+            .args([
+                "-lavfi",
+                "[0:v]scale=640:360:flags=lanczos,format=yuv420p,settb=1/30,setpts=N[ref];[1:v]format=yuv420p,settb=1/30,setpts=N[test];[ref][test]ssim",
+                "-frames:v",
+                "60",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        let ssim: f64 = text
+            .rsplit_once("All:")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(ssim > 0.98, "{codec} SSIM: {ssim}");
+        assert!(sizes[1] < sizes[0] * 3 / 4, "{codec}: {sizes:?}");
+        println!(
+            "{codec}: lossless={} compact={} SSIM={ssim}",
+            sizes[0], sizes[1]
+        );
+        if codec == "h264_nvenc" {
+            let clip = Clip {
+                path: root.join("1.mkv"),
+                fps: 30,
+                frames: 60,
+            };
+            let (tx, _) = mpsc::channel();
+            let smoothed =
+                smooth_clip(&encoder, &clip, 1, Arc::new(AtomicBool::new(false)), &tx).unwrap();
+            assert_eq!(validate_video(&encoder, &smoothed, false).unwrap(), 120);
+            println!("Compact NVIDIA FG verified: {}", smoothed.display());
+        }
+        drop(lock);
+    }
+}
+
+#[test]
+#[ignore]
+fn webm_smoothing_uses_gpu_av1_with_nvidia_and_preserves_audio() {
+    let encoder = find_encoder().unwrap();
+    let (root, _, lock, _) = recovery_fixture("webm-smoothing");
+    let original = root.join("source.webm");
+    let output = command(&encoder)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "libvpx-vp9",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+            "-c:a",
+            "libopus",
+        ])
+        .arg(&original)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let clip = Clip {
+        path: original.clone(),
+        fps: 30,
+        frames: 30,
+    };
+    let audio_packets = |path: &std::path::Path| {
+        let output = Command::new(encoder.with_file_name("ffprobe.exe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_data_hash",
+                "sha256",
+                "-show_entries",
+                "packet=pts,duration,data_hash",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let packets = data["packets"].as_array().unwrap();
+        let start = packets[0]["pts"].as_i64().unwrap();
+        packets
+            .iter()
+            .map(|packet| {
+                serde_json::json!({
+                    "hash": packet["data_hash"],
+                    "duration": packet["duration"],
+                    "pts": packet["pts"].as_i64().unwrap() - start,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let audio = audio_packets(&original);
+    for method in [0, 1] {
+        let (tx, events) = mpsc::channel();
+        let path = smooth_clip(
+            &encoder,
+            &clip,
+            method,
+            Arc::new(AtomicBool::new(false)),
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(validate_video(&encoder, &path, true).unwrap(), 60);
+        assert_eq!(audio_packets(&path), audio);
+        let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_streams",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(
+            data["streams"][0]["codec_name"],
+            if method == 1 { "av1" } else { "vp9" }
+        );
+        let (start, _) = super::encoder::video_info(&encoder, &path).unwrap();
+        let (original_start, _) = super::encoder::video_info(&encoder, &original).unwrap();
+        assert!((start - original_start).abs() < 0.002);
+        let reports: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Encoder(name, detail) => Some((name, detail)),
+                _ => None,
+            })
+            .collect();
+        if method == 1 {
+            assert!(
+                reports
+                    .iter()
+                    .all(|(name, _)| name == "Nvidia Frame Generation")
+            );
+            assert!(
+                reports
+                    .iter()
+                    .any(|(_, detail)| detail == "Encoding: GPU AV1")
+            );
+        }
+        println!(
+            "WebM method={method}: {:?}, 60 frames and unchanged Opus packets: {}",
+            reports,
+            path.display()
+        );
+    }
+    drop(lock);
+}
+
+#[test]
+#[ignore]
+fn region_recordings_keep_fine_color_detail() {
+    let encoder = find_encoder().unwrap();
+    let source =
+        "testsrc2=size=160x96:rate=30,format=bgra,drawgrid=width=4:height=4:thickness=1:color=red";
+    for codec in ["h264_nvenc", "libx264", "libvpx-vp9"] {
+        let (root, _, lock, _) = recovery_fixture(&format!("region-detail-{codec}"));
+        let config = Config {
+            source: 2,
+            ..Config::default()
+        };
+        let path = root.join("region.mkv");
+        let mut cmd = command(&encoder);
+        cmd.args(["-f", "lavfi", "-i", source, "-frames:v", "30"]);
+        video_options(
+            &mut cmd,
+            codec,
+            (160, 96),
+            config.video_bitrate((160, 96)),
+            &config,
+        );
+        let output = cmd.arg(&path).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(validate_video(&encoder, &path, false).unwrap(), 30);
+        let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=pix_fmt",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "yuv444p");
+        let output = Command::new(&encoder)
+            .args(["-hide_banner", "-f", "lavfi", "-i", source, "-i"])
+            .arg(&path)
+            .args(["-lavfi", "[0:v]scale=160:96:flags=lanczos,format=yuv444p,settb=1/30,setpts=N[ref];[1:v]settb=1/30,setpts=N[test];[ref][test]ssim", "-frames:v", "30", "-f", "null", "-"])
+            .output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stderr);
+        let ssim: f64 = text
+            .rsplit_once("All:")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(ssim > 0.99, "{codec}: {ssim}");
+        println!(
+            "160x96 region {codec}: SSIM={ssim}, {} bytes",
+            std::fs::metadata(&path).unwrap().len()
+        );
+        drop(lock);
+    }
+}
+
+#[test]
+#[ignore]
+fn native_gpu_records_selected_resolution_and_fps() {
+    let encoder = find_encoder().unwrap();
+    let (displays, _) = crate::platform::sources().unwrap();
+    let display = displays.first().unwrap();
+    for (resolution, fps_index) in [(0, 0), (2, 5), (2, 8), (3, 3), (4, 1), (5, 3)] {
+        let (root, _, lock, _) = recovery_fixture(&format!("gpu-{resolution}-{fps_index}"));
+        let config = Config {
+            output: root,
+            gpu_capture: true,
+            encoder: if resolution == 0 { 0 } else { 1 },
+            resolution,
+            fps: fps_index,
+            cursor: false,
+            ..Config::default()
+        };
+        let size = config.output_size((display.bounds.width, display.bounds.height));
+        let session = Session::start(
+            config,
+            Target::Display(display.monitor),
+            None,
+            display.bounds,
+            Arc::new(AudioShared::default()),
+        )
+        .unwrap();
+        let mut native = false;
+        loop {
+            match session
+                .events
+                .recv_timeout(Duration::from_secs(40))
+                .unwrap()
+            {
+                Event::Encoder(name, detail) => {
+                    println!("{name}: {detail}");
+                    native |= name.starts_with("GPU ");
+                }
+                Event::Started => break,
+                Event::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+        session.stop.store(true, Ordering::Relaxed);
+        let path = match recording_event(&session) {
+            Event::Finished(path) => path,
+            Event::Failed(error) => panic!("{error}"),
+            _ => panic!("Expected saved recording"),
+        };
+        assert!(native, "GPU path fell back to BGRA");
+        let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_streams",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let data: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let stream = &data["streams"][0];
+        assert_eq!(stream["width"], size.0);
+        assert_eq!(stream["height"], size.1);
+        assert_eq!(stream["r_frame_rate"], format!("{}/1", FPS[fps_index]));
+        let frames = validate_video(&encoder, &path, true).unwrap();
+        println!(
+            "GPU verified: {}x{} at {} FPS, {frames} frames: {}",
+            size.0,
+            size.1,
+            FPS[fps_index],
+            path.display()
+        );
+        drop(session);
+        drop(lock);
     }
 }
 

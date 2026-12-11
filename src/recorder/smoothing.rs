@@ -167,9 +167,51 @@ pub(super) fn smooth_clip(
             "-enc_time_base",
             &format!("1/{timebase}"),
         ]);
+        let hardware_codec = if method == 1 && extension == "webm" {
+            let _ = events.send(Event::Encoder(
+                "Nvidia Frame Generation".into(),
+                "Checking GPU AV1".into(),
+            ));
+            let mut probe = command(encoder);
+            probe.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=size={}x{}:rate={target}", size.0, size.1),
+                "-frames:v",
+                "1",
+                "-c:v",
+                "av1_nvenc",
+                "-f",
+                "null",
+                "-",
+            ]);
+            match run_progress(&mut probe, None, Some(cancel.clone()), None, None) {
+                Ok(1) => Some("av1_nvenc"),
+                _ if cancel.load(Ordering::Relaxed) => return Err("Processing cancelled".into()),
+                _ => None,
+            }
+        } else if method == 1 && matches!(extension.as_str(), "mp4" | "mkv") {
+            Some("h264_nvenc")
+        } else {
+            None
+        };
         match extension.as_str() {
-            "webm" => {
-                let _ = events.send(Event::Encoder("CPU VP9".into(), String::new()));
+            "webm" if hardware_codec.is_none() => {
+                let _ = events.send(Event::Encoder(
+                    if method == 1 {
+                        "Nvidia Frame Generation"
+                    } else {
+                        "CPU VP9"
+                    }
+                    .into(),
+                    if method == 1 {
+                        "Encoding: CPU VP9 (GPU AV1 unavailable)"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ));
                 cmd.args([
                     "-c:v",
                     "libvpx-vp9",
@@ -184,17 +226,35 @@ pub(super) fn smooth_clip(
                 ]);
             }
             "avi" => {
-                let _ = events.send(Event::Encoder("CPU MPEG-4".into(), String::new()));
+                let _ = events.send(Event::Encoder(
+                    if method == 1 {
+                        "Nvidia Frame Generation"
+                    } else {
+                        "CPU MPEG-4"
+                    }
+                    .into(),
+                    if method == 1 {
+                        "Encoding: CPU MPEG-4"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ));
                 cmd.args(["-c:v", "mpeg4", "-q:v", "2", "-bf", "0"]);
             }
-            _ if method == 1 => {
+            _ if hardware_codec.is_some() => {
                 let _ = events.send(Event::Encoder(
                     "Nvidia Frame Generation".into(),
-                    String::new(),
+                    if extension == "webm" {
+                        "Encoding: GPU AV1"
+                    } else {
+                        "Encoding: GPU H.264"
+                    }
+                    .into(),
                 ));
                 cmd.args([
                     "-c:v",
-                    "h264_nvenc",
+                    hardware_codec.unwrap(),
                     "-preset",
                     "p4",
                     "-cq",
@@ -204,6 +264,18 @@ pub(super) fn smooth_clip(
                     "-bf",
                     "0",
                 ]);
+                if hardware_codec == Some("av1_nvenc") {
+                    let pixels = u64::from(size.0) * u64::from(size.1);
+                    let rate = pixels * u64::from(target);
+                    let level = if pixels <= 8_912_896 && rate <= 534_773_760 {
+                        "5.1"
+                    } else if pixels <= 8_912_896 && rate <= 1_069_547_520 {
+                        "5.2"
+                    } else {
+                        "6.3"
+                    };
+                    cmd.args(["-level", level]);
+                }
             }
             _ => {
                 let _ = events.send(Event::Encoder("CPU x264".into(), String::new()));

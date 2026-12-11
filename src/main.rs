@@ -138,6 +138,7 @@ impl App {
         ui.set_interpolation_enabled(c.interpolate);
         ui.set_smoothing_method(c.smoothing_method as i32);
         ui.set_frame_generation_optimization(c.frame_generation_optimization);
+        ui.set_frame_generation_quality(c.frame_generation_quality as i32);
         ui.set_interpolation_target(format!("{} FPS (×2)", settings::FPS[c.fps] * 2).into());
         ui.set_resolution_index(c.resolution as i32);
         ui.set_priority_index(c.priority as i32);
@@ -155,7 +156,7 @@ impl App {
         ui.set_video_bitrate(c.video_bitrate(source_size) as f32);
         let estimated_size = c.estimated_mb_per_minute(source_size);
         ui.set_size_estimate(
-            if c.frame_generation_optimized() {
+            if c.frame_generation_optimized() || c.recording_quality().is_some() {
                 "Variable size".into()
             } else if estimated_size >= 1000.0 {
                 format!("~ {:.2} GB / min", estimated_size / 1000.0)
@@ -471,6 +472,7 @@ impl App {
             "interpolate" => self.config.interpolate = n != 0,
             "smoothing-method" => self.config.smoothing_method = n.min(1),
             "frame-generation-optimization" => self.config.frame_generation_optimization = n != 0,
+            "frame-generation-quality" => self.config.frame_generation_quality = n.min(1),
             "gpu-capture" => self.config.gpu_capture = n != 0,
             "recording-log" => self.config.recording_log = n != 0,
             "timer" => self.config.timer = n.min(3),
@@ -1078,6 +1080,13 @@ mod tests {
         assert_eq!(ui.get_size_estimate(), balanced_estimate);
         app.change("smoothing-method", 1, &ui).unwrap();
         assert_eq!(ui.get_size_estimate(), "Variable size");
+        assert_eq!(ui.get_frame_generation_quality(), 0);
+        assert!(app.config.frame_generation_lossless());
+        app.change("frame-generation-quality", 1, &ui).unwrap();
+        assert_eq!(ui.get_frame_generation_quality(), 1);
+        assert_eq!(app.config.recording_quality(), Some(14));
+        app.change("frame-generation-quality", 0, &ui).unwrap();
+        assert!(app.config.frame_generation_lossless());
         app.change("frame-generation-optimization", 0, &ui).unwrap();
         assert!(!ui.get_frame_generation_optimization());
         assert_eq!(ui.get_size_estimate(), balanced_estimate);
@@ -1300,6 +1309,7 @@ mod tests {
             ("smoothing-tooltip", "settings", 0, 650),
             ("smoothing-revealed", "settings", 0, 650),
             ("frame-generation", "settings", 0, 650),
+            ("frame-generation-compact", "settings", 0, 650),
             ("frame-generation-tooltip", "settings", 0, 650),
             ("settings-motion", "settings", 0, 650),
             ("capture-motion", "source", 0, 350),
@@ -1349,6 +1359,10 @@ mod tests {
                     ("interpolate", 1),
                     ("smoothing-method", 1),
                     ("frame-generation-optimization", 1),
+                    (
+                        "frame-generation-quality",
+                        i32::from(name == "frame-generation-compact"),
+                    ),
                 ] {
                     app.borrow_mut().change(setting, value, &ui).unwrap();
                 }

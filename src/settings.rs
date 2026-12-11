@@ -74,6 +74,7 @@ pub struct Config {
     pub interpolate: bool,
     pub smoothing_method: usize,
     pub frame_generation_optimization: bool,
+    pub frame_generation_quality: usize,
     pub last_original: Option<Clip>,
     pub resolution: usize,
     pub bitrate: u32,
@@ -109,6 +110,7 @@ impl Default for Config {
             interpolate: false,
             smoothing_method: 0,
             frame_generation_optimization: false,
+            frame_generation_quality: 0,
             last_original: None,
             resolution: 0,
             bitrate: 16,
@@ -177,6 +179,7 @@ impl Config {
         value.format = value.format.min(3);
         value.encoder = value.encoder.min(ENCODERS.len() - 1);
         value.smoothing_method = value.smoothing_method.min(1);
+        value.frame_generation_quality = value.frame_generation_quality.min(1);
         value.resolution = value.resolution.min(6);
         value.timer = value.timer.min(3);
         value.source = value.source.min(2);
@@ -241,6 +244,22 @@ impl Config {
         self.interpolate && self.smoothing_method == 1 && self.frame_generation_optimization
     }
 
+    pub fn recording_quality(&self) -> Option<u32> {
+        if self.frame_generation_lossless() {
+            None
+        } else if self.frame_generation_optimized() {
+            Some(14)
+        } else if self.source == 2 && self.auto_bitrate {
+            Some([10, 12, 14][self.compression.min(2)])
+        } else {
+            None
+        }
+    }
+
+    pub fn frame_generation_lossless(&self) -> bool {
+        self.frame_generation_optimized() && self.frame_generation_quality == 0
+    }
+
     pub fn estimated_mb_per_minute(&self, source: (u32, u32)) -> f64 {
         let audio = [96, 128, 192, 256, 320][self.audio_bitrate.min(4)];
         (self.video_bitrate(source) as f64 + audio as f64 / 1000.0) * 7.5
@@ -272,6 +291,33 @@ mod tests {
             };
             assert_eq!(config.frame_generation_optimized(), expected);
         }
+    }
+
+    #[test]
+    fn recording_quality_preserves_lossless_and_manual_region_settings() {
+        let mut config: Config = serde_json::from_str(
+            r#"{"interpolate":true,"smoothing_method":1,"frame_generation_optimization":true}"#,
+        )
+        .unwrap();
+        assert!(config.frame_generation_lossless());
+        assert_eq!(config.recording_quality(), None);
+        config.frame_generation_quality = 1;
+        assert!(!config.frame_generation_lossless());
+        assert_eq!(config.recording_quality(), Some(14));
+        let restored: Config =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(restored.frame_generation_quality, 1);
+        config.interpolate = false;
+        assert_eq!(config.recording_quality(), None);
+        config.source = 2;
+        for (compression, quality) in [(0, 10), (1, 12), (2, 14)] {
+            config.compression = compression;
+            assert_eq!(config.recording_quality(), Some(quality));
+        }
+        config.auto_bitrate = false;
+        config.bitrate = 20;
+        assert_eq!(config.recording_quality(), None);
+        assert_eq!(config.video_bitrate((160, 90)), 20);
     }
 
     #[test]
