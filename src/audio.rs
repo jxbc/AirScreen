@@ -68,13 +68,28 @@ struct Resampler {
 }
 
 impl Resampler {
+    #[cfg(test)]
     fn process(&mut self, input: &[[f32; 2]], input_rate: u32, output_rate: u32) -> Vec<[f32; 2]> {
+        let mut output = Vec::new();
+        self.process_into(input, input_rate, output_rate, &mut output);
+        output
+    }
+
+    fn process_into(
+        &mut self,
+        input: &[[f32; 2]],
+        input_rate: u32,
+        output_rate: u32,
+        output: &mut Vec<[f32; 2]>,
+    ) {
+        output.clear();
         if input_rate == output_rate {
-            return input.to_vec();
+            output.extend_from_slice(input);
+            return;
         }
         self.frames.extend(input.iter().copied());
         let step = input_rate as f64 / output_rate as f64;
-        let mut output = Vec::with_capacity((input.len() as f64 / step).ceil() as usize + 1);
+        output.reserve((input.len() as f64 / step).ceil() as usize + 1);
         while self.position + 1.0 < self.frames.len() as f64 {
             let left = self.position.floor() as usize;
             let fraction = self.position.fract() as f32;
@@ -89,7 +104,6 @@ impl Resampler {
         let consumed = (self.position.floor() as usize).min(self.frames.len().saturating_sub(1));
         self.frames.drain(..consumed);
         self.position -= consumed as f64;
-        output
     }
 }
 
@@ -101,6 +115,7 @@ struct Samples {
     packet_end: Option<cpal::StreamInstant>,
     next_frame: Option<u64>,
     resampler: Resampler,
+    output: Vec<[f32; 2]>,
 }
 
 impl Samples {
@@ -126,12 +141,15 @@ impl Samples {
         self.packet_end = capture.add(Duration::from_secs_f64(
             input.len() as f64 / input_rate as f64,
         ));
-        let values = self.resampler.process(input, input_rate, rate);
+        let mut values = std::mem::take(&mut self.output);
+        self.resampler
+            .process_into(input, input_rate, rate, &mut values);
         let first = self
             .next_frame
             .unwrap_or_else(|| at.max(0.0).round() as u64);
         self.next_frame = Some(first + values.len() as u64);
         self.insert(first, &values, rate);
+        self.output = values;
     }
 
     fn insert(&mut self, at: u64, values: &[[f32; 2]], rate: u32) {
@@ -308,6 +326,7 @@ fn open_stream(index: usize, name: &str, shared: Arc<AudioShared>) -> Result<cpa
     };
     let channels = config.channels as usize;
     let input_rate = config.sample_rate.0;
+    let mut input = Vec::new();
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &config,
@@ -319,6 +338,7 @@ fn open_stream(index: usize, name: &str, shared: Arc<AudioShared>) -> Result<cpa
                     index,
                     &shared,
                     info.timestamp(),
+                    &mut input,
                 )
             },
             error,
@@ -334,6 +354,7 @@ fn open_stream(index: usize, name: &str, shared: Arc<AudioShared>) -> Result<cpa
                     index,
                     &shared,
                     info.timestamp(),
+                    &mut input,
                 )
             },
             error,
@@ -349,6 +370,7 @@ fn open_stream(index: usize, name: &str, shared: Arc<AudioShared>) -> Result<cpa
                     index,
                     &shared,
                     info.timestamp(),
+                    &mut input,
                 )
             },
             error,
@@ -368,6 +390,7 @@ fn accept(
     index: usize,
     shared: &AudioShared,
     timestamp: cpal::InputStreamTimestamp,
+    input: &mut Vec<[f32; 2]>,
 ) {
     let timing = {
         let clock = shared.clock.lock().unwrap();
@@ -387,7 +410,7 @@ fn accept(
     } else {
         track.gain.load(Ordering::Relaxed) as f32 / 100.0
     };
-    let mut input = Vec::new();
+    input.clear();
     let mut frame = [0.0; 2];
     let mut peak = 0.0f32;
     for (i, value) in data.enumerate() {

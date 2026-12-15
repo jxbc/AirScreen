@@ -480,12 +480,12 @@ pub struct Encoder {
     codec: ICodecAPI,
     allocator: IMFVideoSampleAllocatorEx,
     device: ID3D11Device,
-    context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    input_view: ID3D11VideoProcessorInputView,
+    input_views: RefCell<Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    output_views: RefCell<Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>>,
     stream: u32,
     pub input_size: (u32, u32),
     pub output_size: (u32, u32),
@@ -608,6 +608,35 @@ fn activate_hardware(luid: windows::Win32::Foundation::LUID) -> windows::core::R
     }
 }
 
+#[windows::core::implement(IMFAsyncCallback)]
+struct RecycleSample {
+    pool: std::sync::Weak<Mutex<Vec<(u32, u32, IMFSample)>>>,
+    size: u32,
+    alignment: u32,
+}
+
+impl IMFAsyncCallback_Impl for RecycleSample_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_NOTIMPL,
+        ))
+    }
+
+    fn Invoke(&self, result: windows::core::Ref<IMFAsyncResult>) -> windows::core::Result<()> {
+        if let Some(pool) = self.pool.upgrade() {
+            let result = result.as_ref().ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+            })?;
+            let sample: IMFSample = unsafe { result.GetObject()?.cast()? };
+            let mut pool = pool.lock().unwrap();
+            if pool.len() < 8 {
+                pool.push((self.size, self.alignment, sample));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Hardware {
     activation: IMFActivate,
     transform: IMFTransform,
@@ -615,6 +644,9 @@ struct Hardware {
     ready: u32,
     encoded: u64,
     drained: bool,
+    output_info: Option<MFT_OUTPUT_STREAM_INFO>,
+    output_callback: Option<IMFAsyncCallback>,
+    output_pool: Arc<Mutex<Vec<(u32, u32, IMFSample)>>>,
 }
 
 impl Hardware {
@@ -649,6 +681,9 @@ impl Hardware {
                 ready: 0,
                 encoded: 0,
                 drained: false,
+                output_info: None,
+                output_callback: None,
+                output_pool: Arc::new(Mutex::new(Vec::new())),
             }),
             Err(error) => {
                 unsafe {
@@ -662,19 +697,52 @@ impl Hardware {
     fn output(&mut self, writer: &IMFSinkWriter, stream: u32) -> windows::core::Result<()> {
         unsafe {
             for _ in 0..4 {
-                let info = self.transform.GetOutputStreamInfo(0)?;
+                let info = match self.output_info {
+                    Some(info) => info,
+                    None => {
+                        let info = self.transform.GetOutputStreamInfo(0)?;
+                        self.output_info = Some(info);
+                        info
+                    }
+                };
                 let sample = if info.dwFlags
                     & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                         | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
                     == 0
                 {
-                    let sample = MFCreateSample()?;
-                    let buffer = if info.cbAlignment > 1 {
-                        MFCreateAlignedMemoryBuffer(info.cbSize, info.cbAlignment - 1)?
-                    } else {
-                        MFCreateMemoryBuffer(info.cbSize)?
+                    let recycled = {
+                        let mut pool = self.output_pool.lock().unwrap();
+                        pool.iter()
+                            .position(|(size, alignment, _)| {
+                                *size == info.cbSize && *alignment == info.cbAlignment
+                            })
+                            .map(|index| pool.swap_remove(index).2)
                     };
-                    sample.AddBuffer(&buffer)?;
+                    let sample = if let Some(sample) = recycled {
+                        sample.DeleteAllItems()?;
+                        sample.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                        sample
+                    } else {
+                        let sample: IMFSample = MFCreateTrackedSample()?.cast()?;
+                        let buffer = if info.cbAlignment > 1 {
+                            MFCreateAlignedMemoryBuffer(info.cbSize, info.cbAlignment - 1)?
+                        } else {
+                            MFCreateMemoryBuffer(info.cbSize)?
+                        };
+                        sample.AddBuffer(&buffer)?;
+                        sample
+                    };
+                    let callback = self.output_callback.get_or_insert_with(|| {
+                        RecycleSample {
+                            pool: Arc::downgrade(&self.output_pool),
+                            size: info.cbSize,
+                            alignment: info.cbAlignment,
+                        }
+                        .into()
+                    });
+                    sample
+                        .cast::<IMFTrackedSample>()?
+                        .SetAllocator(&*callback, None)?;
                     Some(sample)
                 } else {
                     None
@@ -701,6 +769,9 @@ impl Hardware {
                         return Ok(());
                     }
                     Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.output_info = None;
+                        self.output_callback = None;
+                        self.output_pool.lock().unwrap().clear();
                         let media_type = self.transform.GetOutputAvailableType(0, 0)?;
                         self.transform.SetOutputType(0, &media_type, 0)?;
                         writer.SetInputMediaType(stream, &media_type, None)?;
@@ -959,12 +1030,12 @@ impl Encoder {
                 codec,
                 allocator,
                 device: frame.device.clone(),
-                context: frame.context.clone(),
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                input_view,
+                input_views: RefCell::new(vec![(frame.texture.clone(), input_view)]),
+                output_views: RefCell::new(Vec::new()),
                 stream,
                 input_size,
                 output_size,
@@ -999,7 +1070,7 @@ impl Encoder {
         }
     }
 
-    pub fn convert(&self, sample: &IMFSample) -> Result<(), String> {
+    pub fn convert(&self, sample: &IMFSample, frame: &GpuFrame) -> Result<(), String> {
         (|| unsafe {
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let mut raw = std::ptr::null_mut();
@@ -1030,19 +1101,56 @@ impl Encoder {
                     ..Default::default()
                 }
             };
-            let mut output_view = None;
-            self.video_device.CreateVideoProcessorOutputView(
-                &texture,
-                &self.enumerator,
-                &view_desc,
-                Some(&mut output_view),
-            )?;
-            let output_view = output_view.ok_or_else(|| {
-                windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED)
-            })?;
+            let subresource = buffer.GetSubresourceIndex()?;
+            let mut views = self.output_views.borrow_mut();
+            let output_view = if let Some((_, _, view)) = views
+                .iter()
+                .find(|(resource, index, _)| resource == &texture && *index == subresource)
+            {
+                view.clone()
+            } else {
+                let mut output_view = None;
+                self.video_device.CreateVideoProcessorOutputView(
+                    &texture,
+                    &self.enumerator,
+                    &view_desc,
+                    Some(&mut output_view),
+                )?;
+                let output_view = output_view.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED)
+                })?;
+                if views.len() >= 8 {
+                    views.clear();
+                }
+                views.push((texture.clone(), subresource, output_view.clone()));
+                output_view
+            };
+            drop(views);
+            let mut inputs = self.input_views.borrow_mut();
+            let input_view = if let Some((_, view)) =
+                inputs.iter().find(|(texture, _)| texture == &frame.texture)
+            {
+                view.clone()
+            } else {
+                let mut view = None;
+                self.video_device.CreateVideoProcessorInputView(
+                    &frame.texture,
+                    &self.enumerator,
+                    &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                    Some(&mut view),
+                )?;
+                let view = view.ok_or_else(|| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED)
+                })?;
+                inputs.push((frame.texture.clone(), view.clone()));
+                view
+            };
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(input_view)),
                 ..Default::default()
             };
             let result = self.video_context.VideoProcessorBlt(
@@ -1053,7 +1161,6 @@ impl Encoder {
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result?;
-            self.context.Flush();
             self.device.GetDeviceRemovedReason()?;
             Ok::<_, windows::core::Error>(())
         })()
@@ -1396,6 +1503,48 @@ impl Drop for Fruc {
             for buffer in self.buffers.iter().copied().filter(|p| *p != 0) {
                 (self.cuda.free)(buffer);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_sample_returns_to_pool_only_after_last_consumer_releases_it() {
+        let _runtime = Runtime::new().unwrap();
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let callback: IMFAsyncCallback = RecycleSample {
+            pool: Arc::downgrade(&pool),
+            size: 1024,
+            alignment: 0,
+        }
+        .into();
+        for _ in 0..3 {
+            let sample: IMFSample = pool
+                .lock()
+                .unwrap()
+                .pop()
+                .map(|(_, _, sample)| sample)
+                .unwrap_or_else(|| unsafe { MFCreateTrackedSample().unwrap().cast().unwrap() });
+            let consumer = sample.clone();
+            unsafe {
+                sample
+                    .cast::<IMFTrackedSample>()
+                    .unwrap()
+                    .SetAllocator(&callback, None)
+                    .unwrap()
+            };
+            drop(sample);
+            assert!(pool.lock().unwrap().is_empty());
+            drop(consumer);
+            let started = Instant::now();
+            while pool.lock().unwrap().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(3));
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(pool.lock().unwrap().len(), 1);
         }
     }
 }

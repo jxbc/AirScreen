@@ -350,6 +350,7 @@ pub(super) fn publish_file(
 
 pub(super) fn cleanup(work: &Path, partial: &Path, lock: File) {
     let _ = std::fs::remove_file(work.join("session.json"));
+    let _ = std::fs::remove_file(work.join("session.json.tmp"));
     for name in [
         "video.mkv",
         "video.mp4",
@@ -417,9 +418,23 @@ pub(super) fn recover(
 }
 
 pub(super) fn save_info(work: &Path, info: &RecordingInfo) -> Result<(), String> {
-    let mut metadata = File::create(work.join("session.json")).map_err(|e| e.to_string())?;
+    let temporary = work.join("session.json.tmp");
+    let mut metadata = File::create(&temporary).map_err(|e| e.to_string())?;
     serde_json::to_writer(&mut metadata, info).map_err(|e| e.to_string())?;
-    metadata.sync_all().map_err(|e| e.to_string())
+    metadata.sync_all().map_err(|e| e.to_string())?;
+    drop(metadata);
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let moved = unsafe {
+        MoveFileExW(
+            crate::platform::wide(&temporary.to_string_lossy()).as_ptr(),
+            crate::platform::wide(&work.join("session.json").to_string_lossy()).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 pub(super) fn finish_recording(

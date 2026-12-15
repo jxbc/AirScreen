@@ -1,7 +1,7 @@
 use super::{
     Event, Recorded, Target,
     capture::{self, FramePacer, Pixels, RunningCapture, copy_frame},
-    encoder::{command, native_owner, select_encoder, spawn_encoder, video_options},
+    encoder::{Watchdog, command, native_owner, select_encoder, spawn_encoder, video_options},
     storage::{RecordingInfo, cleanup, finish_recording, save_info, session_lock},
 };
 use crate::{
@@ -25,6 +25,10 @@ use std::{
 };
 
 const WARMUP_FRAMES: u64 = 32;
+
+pub(super) fn encoder_lag_exceeded(expected: u64, submitted: u64, fps: u32) -> bool {
+    expected.saturating_sub(submitted) > u64::from(fps.max(1))
+}
 
 pub(super) struct RecordingRequest {
     pub(super) config: Config,
@@ -231,7 +235,7 @@ fn prepare_gpu(
         let sample = gpu.allocate()?;
         {
             let _p = pixels.lock().unwrap();
-            gpu.convert(&sample)?;
+            gpu.convert(&sample, _p.gpu.as_ref().ok_or("GPU frame unavailable")?)?;
         }
         gpu.write(&sample, index)?;
     }
@@ -359,6 +363,7 @@ impl Recording<'_> {
                 .stderr(std::fs::File::create(&log).map_err(|e| e.to_string())?),
             work,
         )?;
+        let watchdog = Watchdog::new(&child, stop.clone())?;
         let mut input = child.stdin.take().unwrap();
         let frame_bytes = input_size.0 as usize * input_size.1 as usize * 4;
         let mut buffer = vec![0u8; frame_bytes];
@@ -384,7 +389,9 @@ impl Recording<'_> {
                 if stop.load(Ordering::Relaxed) {
                     return Err("Recording cancelled".into());
                 }
+                watchdog.arm(Duration::from_secs(8), true);
                 input.write_all(&buffer).map_err(|e| e.to_string())?;
+                watchdog.disarm();
             }
             let wait = Instant::now();
             while encoded_frames.load(Ordering::Acquire) == 0 {
@@ -426,6 +433,7 @@ impl Recording<'_> {
         let first_sequence = pixels.lock().unwrap().begin_measurement();
         let (mut last_sequence, mut repeated) = (0, 0u64);
         let mut last_crop = None;
+        let mut reader = Pixels::default();
         let mut failure = None;
         let mut late_frames = 0u64;
         let mut max_lateness = Duration::ZERO;
@@ -439,6 +447,16 @@ impl Recording<'_> {
             }
             let elapsed = audio.clock.lock().unwrap().elapsed();
             let expected = ((elapsed.as_secs_f64() * FPS[config.fps] as f64).ceil() as u64).max(1);
+            if encoder_lag_exceeded(expected, sent, info.fps)
+                || encoder_lag_exceeded(
+                    sent + WARMUP_FRAMES,
+                    encoded_frames.load(Ordering::Acquire),
+                    info.fps,
+                )
+            {
+                failure = Some("Encoder cannot keep up. Lower the FPS or resolution.".into());
+                break;
+            }
             if sent < expected {
                 late_frames += u64::from(expected.saturating_sub(sent) > 1);
                 let sequence;
@@ -454,6 +472,9 @@ impl Recording<'_> {
                         );
                         p = pixels.lock().unwrap();
                     }
+                    p.consume(&mut reader);
+                    drop(p);
+                    let p = &reader;
                     sequence = p.sequence;
                     if p.closed || capture.is_finished() {
                         failure =
@@ -464,6 +485,7 @@ impl Recording<'_> {
                         failure =
                             Some("Capture size changed. The recording was saved.".to_string());
                         stop.store(true, Ordering::Relaxed);
+                        break;
                     }
                     let r = region.as_ref().map(|r| *r.lock().unwrap());
                     let (x, y) = r
@@ -474,16 +496,25 @@ impl Recording<'_> {
                             )
                         })
                         .unwrap_or((0, 0));
-                    if sequence != last_sequence || last_crop != Some((x, y)) {
-                        copy_frame(&p, x, y, input_size, &mut buffer);
+                    if x == 0 && y == 0 && input_size == source_size {
+                        last_crop = None;
+                    } else if sequence != last_sequence || last_crop != Some((x, y)) {
+                        copy_frame(p, x, y, input_size, &mut buffer);
                         last_crop = Some((x, y));
                     }
                 }
-                if let Err(error) = input.write_all(&buffer) {
+                watchdog.arm(Duration::from_secs(8), true);
+                let bytes = if last_crop.is_none() && input_size == source_size {
+                    &reader.bytes
+                } else {
+                    &buffer
+                };
+                if let Err(error) = input.write_all(bytes) {
                     failure = Some(format!("Encoder stopped: {error}"));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
+                watchdog.disarm();
                 max_lateness =
                     max_lateness.max(audio.clock.lock().unwrap().elapsed().saturating_sub(
                         Duration::from_secs_f64(sent as f64 / FPS[config.fps] as f64),
@@ -512,7 +543,9 @@ impl Recording<'_> {
             audio.clock.lock().unwrap().elapsed().as_secs_f64()
         );
         drop(input);
+        watchdog.arm(Duration::from_secs(8), false);
         let encoded = child.wait().map_err(|e| e.to_string());
+        watchdog.disarm();
         let _ = progress_worker.join();
         let written = encoded_frames
             .load(Ordering::Acquire)
@@ -586,6 +619,7 @@ impl Recording<'_> {
         let mut failure = None;
         let mut fresh_waits = 0u64;
         let mut max_lateness = Duration::ZERO;
+        let mut reader = Pixels::default();
         let ready = pixels.lock().unwrap().ready.clone();
         let pacer = FramePacer::new();
         loop {
@@ -595,6 +629,10 @@ impl Recording<'_> {
             }
             let elapsed = audio.clock.lock().unwrap().elapsed();
             let expected = ((elapsed.as_secs_f64() * info.fps as f64).ceil() as u64).max(1);
+            if encoder_lag_exceeded(expected, sent, info.fps) {
+                failure = Some("Encoder cannot keep up. Lower the FPS or resolution.".into());
+                break;
+            }
             if sent < expected {
                 late_frames += u64::from(expected.saturating_sub(sent) > 1);
                 let result = (|| {
@@ -621,8 +659,11 @@ impl Recording<'_> {
                                 "Capture source changed. The recording was saved.".to_string()
                             );
                         }
+                        p.consume(&mut reader);
+                        drop(p);
+                        let p = &reader;
                         sequence = p.sequence;
-                        gpu.convert(&sample)?;
+                        gpu.convert(&sample, p.gpu.as_ref().ok_or("GPU frame unavailable")?)?;
                     }
                     gpu.write(&sample, WARMUP_FRAMES + sent)?;
                     Ok::<_, String>(sequence)

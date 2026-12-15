@@ -35,6 +35,7 @@ pub(super) struct Pixels {
     pub(super) sequence: u64,
     pub(super) gpu_requested: bool,
     pub(super) gpu: Option<crate::gpu::GpuFrame>,
+    pub(super) gpu_spare: Option<crate::gpu::GpuFrame>,
     pub(super) gpu_error: Option<String>,
     pub(super) ready: Arc<FrameReady>,
     pub(super) updated_at: Option<Instant>,
@@ -42,6 +43,21 @@ pub(super) struct Pixels {
 }
 
 impl Pixels {
+    pub(super) fn consume(&mut self, reader: &mut Pixels) {
+        if reader.sequence != self.sequence {
+            std::mem::swap(&mut reader.bytes, &mut self.bytes);
+            if reader.gpu.is_none() {
+                reader.gpu = self.gpu_spare.take();
+            }
+            std::mem::swap(&mut reader.gpu, &mut self.gpu);
+            reader.width = self.width;
+            reader.height = self.height;
+            reader.sequence = self.sequence;
+        }
+        reader.closed = self.closed;
+        reader.gpu_requested = self.gpu_requested;
+    }
+
     fn published(&mut self, width: u32, height: u32) {
         let now = Instant::now();
         if let Some(previous) = self.updated_at.replace(now) {
@@ -63,6 +79,7 @@ impl Pixels {
 pub(super) struct Capture {
     pixels: Arc<Mutex<Pixels>>,
     buffer: Vec<u8>,
+    gpu_buffer: Option<crate::gpu::GpuFrame>,
 }
 
 pub(super) enum RunningCapture {
@@ -229,6 +246,7 @@ impl GraphicsCaptureApiHandler for Capture {
         Ok(Self {
             pixels: ctx.flags,
             buffer: Vec::new(),
+            gpu_buffer: None,
         })
     }
     fn on_frame_arrived(
@@ -241,13 +259,18 @@ impl GraphicsCaptureApiHandler for Capture {
         {
             let mut pixels = self.pixels.lock().unwrap();
             if pixels.gpu_requested {
-                if let Some(gpu) = &pixels.gpu {
+                if let Some(gpu) = &self.gpu_buffer {
+                    drop(pixels);
                     gpu.update(frame);
+                    let mut pixels = self.pixels.lock().unwrap();
+                    std::mem::swap(&mut pixels.gpu, &mut self.gpu_buffer);
                     pixels.published(width, height);
                     return Ok(());
                 } else {
                     match crate::gpu::GpuFrame::new(frame) {
                         Ok(gpu) => {
+                            pixels.gpu_spare = Some(crate::gpu::GpuFrame::new(frame)?);
+                            self.gpu_buffer = Some(crate::gpu::GpuFrame::new(frame)?);
                             pixels.gpu = Some(gpu);
                             pixels.published(width, height);
                             return Ok(());
@@ -323,6 +346,7 @@ impl RunningCapture {
                 let mut handler = Capture {
                     pixels: pixels.clone(),
                     buffer: Vec::new(),
+                    gpu_buffer: None,
                 };
                 let closed_pixels = pixels.clone();
                 let internal_stop = Arc::new(AtomicBool::new(false));
@@ -355,6 +379,7 @@ impl RunningCapture {
                             p.gpu_requested = false;
                             p.gpu = None;
                             p.bytes.clear();
+                            p.gpu_spare = None;
                             p.closed = false;
                             p.gpu_error = Some(format!("GPU capture: {error}\nUsing BGRA capture"));
                         }

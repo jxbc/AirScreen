@@ -72,6 +72,32 @@ impl Session {
         }))
     }
 
+    pub fn smooth_file(
+        path: PathBuf,
+        output: PathBuf,
+        format: usize,
+        quality: usize,
+    ) -> Result<Self, String> {
+        let encoder = find_encoder().ok_or("FFmpeg not found")?;
+        Ok(Self::spawn(move |cancel, tx| {
+            let _ = tx.send(Event::Progress("Smoothing", None));
+            let event = match smoothing::smooth_file(
+                &encoder,
+                &path,
+                &output,
+                format,
+                quality,
+                cancel.clone(),
+                &tx,
+            ) {
+                Ok(path) => Event::Smoothed(path),
+                Err(_) if cancel.load(Ordering::Relaxed) => Event::Cancelled,
+                Err(error) => Event::Failed(error),
+            };
+            let _ = tx.send(event);
+        }))
+    }
+
     pub fn recover(work: PathBuf) -> Result<Self, String> {
         let encoder = find_encoder().ok_or("FFmpeg not found")?;
         let (lock, info) = claim(&work)?;

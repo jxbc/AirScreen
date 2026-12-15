@@ -23,3 +23,11 @@ Here's what makes AirScreen stand out:
 - **Three Compression Presets** — Keep it simple. Choose what matters most to you: smaller file sizes or exceptional video quality.
 
 **Built with Rust. Designed for performance. Free forever.**
+
+## NVIDIA FG for video files
+
+Open **Settings → NVIDIA FG** to choose any video file supported by FFmpeg, including videos recorded outside AirScreen. Select **MP4, WebM, AVI, or MKV**, choose **High, Balanced, or Compact** quality, then click **Process**. NVIDIA FG doubles the frame rate and saves a separate file in the selected save folder. The source stays unchanged. Processing requires a compatible NVIDIA GPU and the Frame Generation runtime in `tools/fruc`.
+
+## Recording overlay
+
+Enable **Settings → General → Recording overlay** for a translucent Start/Stop button at the right edge of the selected display. It stays mostly hidden and slides slightly out on hover and works while AirScreen is minimized. The overlay is excluded from screen recordings.

@@ -7,13 +7,78 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
+
+pub(super) struct Watchdog {
+    deadline: Arc<Mutex<Option<(Instant, bool, Instant)>>>,
+    done: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    pub(super) fn new(child: &Child, stop: Arc<AtomicBool>) -> Result<Self, String> {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let handle = child
+            .as_handle()
+            .try_clone_to_owned()
+            .map_err(|e| e.to_string())?;
+        let deadline = Arc::new(Mutex::new(None::<(Instant, bool, Instant)>));
+        let done = Arc::new(AtomicBool::new(false));
+        let timer = deadline.clone();
+        let finished = done.clone();
+        let worker = thread::spawn(move || {
+            while !finished.load(Ordering::Acquire) {
+                let mut deadline = timer.lock().unwrap();
+                if deadline.is_some_and(|(at, interruptible, started)| {
+                    Instant::now() >= at
+                        || (interruptible
+                            && stop.load(Ordering::Relaxed)
+                            && started.elapsed() >= Duration::from_millis(250))
+                }) {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::TerminateProcess(
+                            handle.as_raw_handle(),
+                            1,
+                        );
+                    }
+                    *deadline = None;
+                    break;
+                }
+                drop(deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Ok(Self {
+            deadline,
+            done,
+            worker: Some(worker),
+        })
+    }
+
+    pub(super) fn arm(&self, timeout: Duration, interruptible: bool) {
+        *self.deadline.lock().unwrap() =
+            Some((Instant::now() + timeout, interruptible, Instant::now()));
+    }
+
+    pub(super) fn disarm(&self) {
+        *self.deadline.lock().unwrap() = None;
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct EncoderOwner {
@@ -129,6 +194,8 @@ pub(super) fn run_progress(
     } else {
         cmd.spawn().map_err(|e| e.to_string())?
     };
+    let heartbeat = Arc::new(Mutex::new(Instant::now()));
+    let pulse = heartbeat.clone();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut feeder = input.map(|input| {
@@ -152,6 +219,9 @@ pub(super) fn run_progress(
                 .strip_prefix("frame=")
                 .and_then(|n| n.trim().parse::<u64>().ok())
             {
+                if frame > frames {
+                    *pulse.lock().unwrap() = Instant::now();
+                }
                 frames = frame;
                 if let Some((events, stage, total)) = &report {
                     let percent = total
@@ -169,6 +239,14 @@ pub(super) fn run_progress(
         text
     });
     let outcome = loop {
+        if heartbeat.lock().unwrap().elapsed() > Duration::from_secs(120) {
+            let _ = child.kill();
+            if let Some(decoder) = &mut decoder {
+                let _ = decoder.0.kill();
+            }
+            let _ = child.wait();
+            break Err("FFmpeg stopped making progress".to_string());
+        }
         if cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -214,6 +292,13 @@ pub(super) fn run_progress(
     {
         let _ = decoder.0.kill();
     }
+    let decoder_watchdog = decoder
+        .as_ref()
+        .map(|decoder| Watchdog::new(&decoder.0, Arc::default()))
+        .transpose()?;
+    if let Some(watchdog) = &decoder_watchdog {
+        watchdog.arm(Duration::from_secs(8), false);
+    }
     let fed = feeder
         .map(|worker| {
             worker
@@ -229,6 +314,9 @@ pub(super) fn run_progress(
     let frames = reader.join().map_err(|_| "Progress reader stopped")?;
     let error = errors.join().map_err(|_| "Error reader stopped")?;
     let outcome = outcome?;
+    if !outcome.success() && !error.trim().is_empty() {
+        return Err(error.trim().to_owned());
+    }
     fed?;
     if decoded
         .map_err(|e| e.to_string())?
@@ -260,7 +348,7 @@ impl Drop for Decoder {
 }
 
 pub(super) fn video_info(encoder: &Path, path: &Path) -> Result<(f64, (u32, u32)), String> {
-    let result = command(encoder)
+    let child = command(encoder)
         .arg("-i")
         .arg(path)
         .args([
@@ -276,8 +364,16 @@ pub(super) fn video_info(encoder: &Path, path: &Path) -> Result<(f64, (u32, u32)
             "-",
         ])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| error.to_string())?;
+    let watchdog = Watchdog::new(&child, Arc::default())?;
+    watchdog.arm(Duration::from_secs(15), false);
+    let result = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    watchdog.disarm();
     if !result.status.success() {
         return Err("Could not read the original video timing".into());
     }

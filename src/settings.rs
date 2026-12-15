@@ -71,6 +71,9 @@ pub struct Config {
     pub encoder: usize,
     pub gpu_capture: bool,
     pub recording_log: bool,
+    pub quick_overlay: bool,
+    pub fg_format: usize,
+    pub fg_quality: usize,
     pub interpolate: bool,
     pub smoothing_method: usize,
     pub frame_generation_optimization: bool,
@@ -107,6 +110,9 @@ impl Default for Config {
             encoder: 0,
             gpu_capture: false,
             recording_log: true,
+            quick_overlay: false,
+            fg_format: 0,
+            fg_quality: 0,
             interpolate: false,
             smoothing_method: 0,
             frame_generation_optimization: false,
@@ -177,6 +183,8 @@ impl Config {
             .unwrap_or_default();
         value.fps = value.fps.min(8);
         value.format = value.format.min(3);
+        value.fg_format = value.fg_format.min(3);
+        value.fg_quality = value.fg_quality.min(2);
         value.encoder = value.encoder.min(ENCODERS.len() - 1);
         value.smoothing_method = value.smoothing_method.min(1);
         value.frame_generation_quality = value.frame_generation_quality.min(1);

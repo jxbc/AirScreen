@@ -31,6 +31,9 @@ struct App {
     audio: AudioEngine,
     region: Arc<Mutex<Region>>,
     overlay: Option<Overlay>,
+    quick_overlay: Option<platform::QuickOverlay>,
+    fg_file: Option<PathBuf>,
+    processing_file: bool,
     selecting: bool,
     session: Option<recorder::Session>,
     recoveries: Vec<PathBuf>,
@@ -135,6 +138,9 @@ impl App {
         ui.set_encoder_options(model(settings::ENCODERS));
         ui.set_gpu_capture(c.gpu_capture);
         ui.set_recording_log(c.recording_log);
+        ui.set_quick_overlay(c.quick_overlay);
+        ui.set_fg_format(c.fg_format as i32);
+        ui.set_fg_quality(c.fg_quality as i32);
         ui.set_interpolation_enabled(c.interpolate);
         ui.set_smoothing_method(c.smoothing_method as i32);
         ui.set_frame_generation_optimization(c.frame_generation_optimization);
@@ -344,6 +350,39 @@ impl App {
 
     fn action(&mut self, name: &str, ui: &AppWindow) -> Result<(), String> {
         match name {
+            "choose-fg-file" if self.phase == 0 => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose a video")
+                    .pick_file()
+                {
+                    ui.set_fg_file(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .as_ref()
+                            .into(),
+                    );
+                    self.fg_file = Some(path);
+                }
+            }
+            "process-fg-file" if self.phase == 0 => {
+                let path = self.fg_file.clone().ok_or("Choose a video file")?;
+                std::fs::create_dir_all(&self.config.output).map_err(|e| e.to_string())?;
+                self.session = Some(recorder::Session::smooth_file(
+                    path,
+                    self.config.output.clone(),
+                    self.config.fg_format,
+                    self.config.fg_quality,
+                )?);
+                self.processing_file = true;
+                self.phase = 5;
+                ui.set_phase(5);
+                ui.set_status("Smoothing".into());
+                ui.set_processing_progress(-1.0);
+                ui.set_encoder_name("".into());
+                ui.set_error("".into());
+                self.pending_smoothing = false;
+            }
             "smooth" if self.phase == 0 => self.begin_smoothing(ui)?,
             "cancel-smoothing" if self.phase == 5 => self.stop(ui),
             "show-original" => {
@@ -459,6 +498,7 @@ impl App {
                     | "mic-gain"
                     | "sound-gain"
                     | "priority"
+                    | "quick-overlay"
                     | "bind"
                     | "clear-bind"
             )
@@ -475,6 +515,9 @@ impl App {
             "frame-generation-quality" => self.config.frame_generation_quality = n.min(1),
             "gpu-capture" => self.config.gpu_capture = n != 0,
             "recording-log" => self.config.recording_log = n != 0,
+            "quick-overlay" => self.config.quick_overlay = n != 0,
+            "fg-format" => self.config.fg_format = n.min(3),
+            "fg-quality" => self.config.fg_quality = n.min(2),
             "timer" => self.config.timer = n.min(3),
             "format" => {
                 self.config.format = n.min(3);
@@ -635,6 +678,32 @@ impl App {
     }
 
     fn tick(&mut self, ui: &AppWindow) {
+        if self.config.quick_overlay {
+            if let Some(display) = self.display().map(|display| display.bounds) {
+                if self.quick_overlay.is_none() {
+                    match platform::QuickOverlay::new(display) {
+                        Ok(overlay) => self.quick_overlay = Some(overlay),
+                        Err(error) => {
+                            self.config.quick_overlay = false;
+                            ui.set_quick_overlay(false);
+                            ui.set_error(error.into());
+                        }
+                    }
+                }
+                if self
+                    .quick_overlay
+                    .as_mut()
+                    .is_some_and(|overlay| overlay.update(display, self.phase))
+                {
+                    if let Err(error) = self.action("record", ui) {
+                        ui.set_error(error.into());
+                    }
+                }
+            }
+        } else {
+            self.quick_overlay = None;
+        }
+
         while let Some(key) = self.keys.poll() {
             if self.binding.is_none() {
                 self.shortcut(key, ui);
@@ -715,6 +784,13 @@ impl App {
                     self.pending_smoothing = automatic;
                 }
                 recorder::Event::Smoothed(path) => {
+                    if self.processing_file {
+                        if let Some(source) = &self.fg_file {
+                            ui.set_original_file(source.to_string_lossy().as_ref().into());
+                        }
+                        ui.set_can_smooth(false);
+                        self.smoothing_source = None;
+                    }
                     ui.set_last_file(path.to_string_lossy().as_ref().into());
                     self.last_file = Some(path);
                     ui.set_status("Saved".into());
@@ -762,6 +838,7 @@ impl App {
         }
         if completed {
             self.session = None;
+            self.processing_file = false;
             self.refresh_recoveries(ui);
             self.phase = 0;
             ui.set_phase(0);
@@ -855,6 +932,9 @@ fn main() -> Result<(), slint::PlatformError> {
         audio,
         region: Arc::new(Mutex::new(Region::default())),
         overlay: None,
+        quick_overlay: None,
+        fg_file: None,
+        processing_file: false,
         selecting: false,
         session: None,
         recoveries: Vec::new(),
@@ -1043,6 +1123,9 @@ mod tests {
                 height: 720,
             })),
             overlay: None,
+            quick_overlay: None,
+            fg_file: None,
+            processing_file: false,
             selecting: false,
             session: None,
             recoveries: Vec::new(),
@@ -1291,6 +1374,7 @@ mod tests {
             ("shortcuts", "settings", 2, 650),
             ("general", "settings", 3, 650),
             ("performance", "settings", 4, 650),
+            ("nvidia-fg", "settings", 5, 650),
             ("capture-full", "source", 0, 350),
             ("capture-window", "source", 0, 350),
             ("capture", "source", 0, 500),

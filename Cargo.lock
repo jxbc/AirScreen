@@ -64,6 +64,7 @@ dependencies = [
  "swag-ui",
  "windows 0.62.2",
  "windows-capture",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
 ]
 
@@ -4110,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "swag-ui"
-version = "1.4.0-jelly"
+version = "1.4.5"
 dependencies = [
  "chrono",
  "i-slint-core",

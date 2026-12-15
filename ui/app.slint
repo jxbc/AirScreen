@@ -115,6 +115,10 @@ export component AppWindow inherits Window {
     in-out property <int> frame-generation-quality;
     in-out property <bool> gpu-capture;
     in-out property <bool> recording-log;
+    in-out property <bool> quick-overlay;
+    in-out property <int> fg-format;
+    in-out property <int> fg-quality;
+    in property <string> fg-file;
     in property <string> interpolation-target;
     in property <string> source-label: "Full screen";
     in property <string> source-detail;
@@ -309,7 +313,7 @@ export component AppWindow inherits Window {
             }
             if root.panel == "settings": VerticalLayout {
                 spacing: 18px; alignment: start;
-                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance"]; current-index <=> root.settings-tab; liquid: true; animated: true; api-help: false; }
+                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance", "NVIDIA FG"]; current-index <=> root.settings-tab; liquid: true; animated: true; api-help: false; }
                 Rectangle {
                     height: 330px;
                     private property <int> active-tab: root.settings-tab;
@@ -365,9 +369,19 @@ export component AppWindow inherits Window {
                             }
                             if root.settings-tab == 3: VerticalLayout {
                                 spacing: 12px;
+                                SectionRow { label: "Recording overlay"; switcher { checked <=> root.quick-overlay; scale: 0.75; api-help: false; accessible-label: "Recording overlay"; toggled(value) => { root.change("quick-overlay", value ? 1 : 0); } } }
                                 SectionRow { label: "Recording log"; switcher { checked <=> root.recording-log; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "Recording log"; toggled(value) => { root.change("recording-log", value ? 1 : 0); } } }
                                 SectionRow { label: "Language"; SwagSelect { options: ["English"]; current-index: 0; } }
                                 SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } TextButton { text: "Browse"; size: small; kind: soft; clicked => { root.action("choose-folder"); } } }
+                            }
+                            if root.settings-tab == 5: VerticalLayout {
+                                spacing: 12px;
+                                SectionRow { label: "Video"; Label { text: root.fg-file; overflow: elide; horizontal-stretch: 1; } TextButton { text: "Choose file"; size: small; kind: soft; api-help: false; enabled: !root.locked; clicked => { root.action("choose-fg-file"); } } }
+                                SectionRow { label: "Output format"; SwagSelect { options: ["MP4", "WebM", "AVI", "MKV"]; current-index <=> root.fg-format; enabled: !root.locked; selected(i) => { root.change("fg-format", i); } } }
+                                SectionRow { label: "Quality"; SwagSelect { options: ["High", "Balanced", "Compact"]; current-index <=> root.fg-quality; enabled: !root.locked; selected(i) => { root.change("fg-quality", i); } } }
+                                SectionRow { label: "Frame rate"; Label { text: "×2"; } }
+                                SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } TextButton { text: "Browse"; size: small; kind: soft; api-help: false; enabled: !root.locked; clicked => { root.action("choose-folder"); } } }
+                                HorizontalLayout { alignment: end; TextButton { text: root.phase == 5 ? "Cancel" : "Process"; kind: solid; size: small; api-help: false; enabled: (root.phase == 0 && root.fg-file != "") || (root.phase == 5 && root.status != "Cancelling"); clicked => { root.action(root.phase == 5 ? "cancel-smoothing" : "process-fg-file"); } } }
                             }
                             if root.settings-tab == 4: VerticalLayout {
                                 spacing: 12px;

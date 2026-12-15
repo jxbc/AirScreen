@@ -767,3 +767,305 @@ mod tests {
         assert!((r.width as f64 / r.height as f64 - 1080.0 / 1920.0).abs() < 0.003);
     }
 }
+
+struct QuickOverlayState {
+    phase: i32,
+    clicked: bool,
+}
+
+pub struct QuickOverlay {
+    handle: HWND,
+    state: Box<QuickOverlayState>,
+    x: f64,
+    hovered: bool,
+    bounds: Option<(i32, i32, i32, i32)>,
+}
+
+impl QuickOverlay {
+    pub fn new(display: Region) -> Result<Self, String> {
+        unsafe {
+            let class = wide("AirScreenQuickRecord");
+            let instance = GetModuleHandleW(std::ptr::null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(quick_overlay_proc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                ..Default::default()
+            });
+            let mut state = Box::new(QuickOverlayState {
+                phase: 0,
+                clicked: false,
+            });
+            let x = display.x + display.width as i32 - 21;
+            let handle = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                wide("AirScreen quick recording").as_ptr(),
+                WS_POPUP,
+                x,
+                display.y + (display.height as i32 - 64) / 2,
+                72,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if handle.is_null() {
+                return Err("Could not show recording overlay".into());
+            }
+            SetWindowLongPtrW(
+                handle,
+                GWLP_USERDATA,
+                state.as_mut() as *mut QuickOverlayState as isize,
+            );
+            if std::env::var_os("AIRSCREEN_CAPTURE_CONTROLS").is_none() {
+                SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE);
+            }
+            let mut overlay = Self {
+                handle,
+                state,
+                x: f64::from(x),
+                hovered: false,
+                bounds: None,
+            };
+            overlay.update(display, 0);
+            ShowWindow(handle, SW_SHOWNOACTIVATE);
+            Ok(overlay)
+        }
+    }
+
+    pub fn update(&mut self, display: Region, phase: i32) -> bool {
+        unsafe {
+            let scale =
+                f64::from(windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.handle).max(96))
+                    / 96.0;
+            let width = (72.0 * scale).round() as i32;
+            let height = (64.0 * scale).round() as i32;
+            let edge = display.x + display.width as i32;
+            let y = display.y + (display.height as i32 - height) / 2;
+            let mut cursor = POINT::default();
+            let cursor_available = GetCursorPos(&mut cursor) != 0;
+            let hovered = cursor_available
+                && cursor.x >= self.x.round() as i32
+                && cursor.x < edge
+                && cursor.y >= y
+                && cursor.y < y + height;
+            let center = f64::from(width) / 2.0;
+            let icon_radius = f64::from(height) / 2.0 * if phase == 0 { 0.52 } else { 0.45 };
+            let visible = if hovered {
+                center
+            } else {
+                center - icon_radius + 2.0 * scale
+            };
+            let target = f64::from(edge) - visible;
+            if self.bounds.is_none() {
+                self.x = target;
+            } else {
+                self.x += (target - self.x) * 0.35;
+            }
+            if (target - self.x).abs() < 0.5 {
+                self.x = target;
+            }
+            let x = self.x.round() as i32;
+            let size_changed = self
+                .bounds
+                .is_none_or(|(_, _, w, h)| w != width || h != height);
+            if self.bounds != Some((x, y, width, height)) {
+                let clip = CreateRectRgn(0, 0, (edge - x).clamp(0, width), height);
+                SetWindowRgn(self.handle, clip, 0);
+                SetWindowPos(
+                    self.handle,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE,
+                );
+                self.bounds = Some((x, y, width, height));
+            }
+            if size_changed || self.state.phase != phase || self.hovered != hovered {
+                self.state.phase = phase;
+                self.hovered = hovered;
+                let screen = GetDC(std::ptr::null_mut());
+                let dc = CreateCompatibleDC(screen);
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width,
+                        biHeight: -height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(
+                    screen,
+                    &info,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if !bitmap.is_null() && !bits.is_null() && !dc.is_null() {
+                    let pixels =
+                        quick_overlay_pixels(width as usize, height as usize, phase, hovered);
+                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+                    let old = SelectObject(dc, bitmap as _);
+                    let position = POINT { x, y };
+                    let size = SIZE {
+                        cx: width,
+                        cy: height,
+                    };
+                    let source = POINT::default();
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    UpdateLayeredWindow(
+                        self.handle,
+                        screen,
+                        &position,
+                        &size,
+                        dc,
+                        &source,
+                        0,
+                        &blend,
+                        ULW_ALPHA,
+                    );
+                    SelectObject(dc, old);
+                }
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap as _);
+                }
+                if !dc.is_null() {
+                    DeleteDC(dc);
+                }
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+            std::mem::take(&mut self.state.clicked)
+        }
+    }
+}
+
+impl Drop for QuickOverlay {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.handle);
+        }
+    }
+}
+
+unsafe extern "system" fn quick_overlay_proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut QuickOverlayState;
+        if ptr.is_null() {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        let state = &mut *ptr;
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_LBUTTONUP => {
+                if state.phase < 4 {
+                    state.clicked = true;
+                }
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                BeginPaint(h, &mut paint);
+                EndPaint(h, &paint);
+                0
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+fn quick_overlay_pixels(width: usize, height: usize, phase: i32, hovered: bool) -> Vec<u8> {
+    let mut pixels = vec![0u8; width * height * 4];
+    let half_width = width as f64 / 2.0;
+    let half_height = height as f64 / 2.0;
+    let radius = half_width.min(half_height);
+    let icon_radius = half_height * if phase == 0 { 0.52 } else { 0.45 };
+    let icon_corner = half_height * 0.18;
+    let background_alpha = if hovered { 0.94 } else { 0.82 };
+    let foreground = if phase >= 4 {
+        [138.0, 138.0, 138.0]
+    } else {
+        [48.0, 59.0, 255.0]
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let dx = (x as f64 + 0.5 - half_width).abs();
+            let dy = (y as f64 + 0.5 - half_height).abs();
+            let qx = dx - (half_width - radius);
+            let qy = dy - (half_height - radius);
+            let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+            let background = (0.5 - distance).clamp(0.0, 1.0) * background_alpha;
+            let icon_distance = if phase == 0 {
+                dx.hypot(dy) - icon_radius
+            } else {
+                let ix = dx - (icon_radius - icon_corner);
+                let iy = dy - (icon_radius - icon_corner);
+                ix.max(0.0).hypot(iy.max(0.0)) + ix.max(iy).min(0.0) - icon_corner
+            };
+            let icon = (0.5 - icon_distance).clamp(0.0, 1.0);
+            let alpha = icon + background * (1.0 - icon);
+            let at = (y * width + x) * 4;
+            for channel in 0..3 {
+                pixels[at + channel] = (icon * foreground[channel]
+                    + (1.0 - icon) * background * [37.0, 28.0, 23.0][channel])
+                    .round() as u8;
+            }
+            pixels[at + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod quick_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_has_smooth_capsule_edges_and_a_large_centered_control() {
+        let directory =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, phase) in [("overlay-ready", 0), ("overlay-stop", 2)] {
+            let pixels = quick_overlay_pixels(72, 64, phase, true);
+            assert_eq!(pixels[3], 0);
+            assert_eq!(pixels[(32 * 72 + 36) * 4 + 3], 255);
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[3] > 0 && pixel[3] < 200)
+            );
+            let image: Vec<u8> = pixels
+                .chunks_exact(4)
+                .flat_map(|pixel| {
+                    [pixel[2], pixel[1], pixel[0]].map(|color| {
+                        (u16::from(color) + 20 * (255 - u16::from(pixel[3])) / 255).min(255) as u8
+                    })
+                })
+                .collect();
+            image::save_buffer(
+                directory.join(format!("{name}.png")),
+                &image,
+                72,
+                64,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
+        }
+    }
+}

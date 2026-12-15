@@ -11,6 +11,7 @@ use crate::settings::{ENCODERS, FPS};
 use std::{
     fs::{File, OpenOptions},
     io::Write,
+    os::windows::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -495,7 +496,7 @@ fn native_gpu_records_selected_resolution_and_fps() {
     let encoder = find_encoder().unwrap();
     let (displays, _) = crate::platform::sources().unwrap();
     let display = displays.first().unwrap();
-    for (resolution, fps_index) in [(0, 0), (2, 5), (2, 8), (3, 3), (4, 1), (5, 3)] {
+    for (resolution, fps_index) in [(0, 0), (2, 5), (2, 6), (2, 8), (3, 3), (4, 1), (5, 3)] {
         let (root, _, lock, _) = recovery_fixture(&format!("gpu-{resolution}-{fps_index}"));
         let config = Config {
             output: root,
@@ -1345,4 +1346,317 @@ fn native_recording_saves_all_formats_with_audio_and_excludes_pause() {
         );
     }
     window_thread.join().unwrap();
+}
+
+#[test]
+fn metadata_replacement_preserves_the_last_committed_session() {
+    let (_, work, lock, mut info) = recovery_fixture("atomic-metadata");
+    storage::save_info(&work, &info).unwrap();
+    let original = std::fs::read(work.join("session.json")).unwrap();
+    std::fs::write(work.join("session.json.tmp"), b"{broken").unwrap();
+    assert_eq!(std::fs::read(work.join("session.json")).unwrap(), original);
+    info.gpu_video = true;
+    storage::save_info(&work, &info).unwrap();
+    let saved: RecordingInfo =
+        serde_json::from_slice(&std::fs::read(work.join("session.json")).unwrap()).unwrap();
+    assert!(saved.gpu_video);
+    assert!(!work.join("session.json.tmp").exists());
+    drop(lock);
+}
+
+#[test]
+fn triple_buffer_keeps_the_read_frame_stable_and_selects_the_latest() {
+    let mut mailbox = Pixels::default();
+    let mut reader = Pixels::default();
+    let mut producer = vec![1u8; 16];
+    for sequence in 1..=100 {
+        producer.resize(16, 0);
+        producer.fill(sequence as u8);
+        std::mem::swap(&mut producer, &mut mailbox.bytes);
+        mailbox.sequence = sequence;
+        mailbox.width = 2;
+        mailbox.height = 2;
+        if sequence % 3 == 0 {
+            mailbox.consume(&mut reader);
+            assert_eq!(reader.bytes, vec![sequence as u8; 16]);
+        } else if sequence > 3 {
+            assert_eq!(reader.bytes, vec![(sequence / 3 * 3) as u8; 16]);
+        }
+    }
+}
+
+#[test]
+fn watchdog_interrupts_a_blocked_pipe_on_timeout_and_cancel() {
+    for cancel in [false, true] {
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(cancel));
+        let watchdog = encoder::Watchdog::new(&child, stop).unwrap();
+        watchdog.arm(Duration::from_millis(if cancel { 5000 } else { 200 }), true);
+        let started = Instant::now();
+        let result = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&vec![0u8; 1024 * 1024]);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!child.wait().unwrap().success());
+    }
+}
+
+#[test]
+#[ignore]
+fn native_high_fps_records_a_moving_1080p_window() {
+    for fps in [144, 240] {
+        check_fps(FPS.iter().position(|value| *value == fps).unwrap(), 6);
+    }
+}
+
+#[test]
+#[ignore]
+fn gpu_crash_worker() {
+    let Some(root) = std::env::var_os("AIRSCREEN_CRASH_TEST") else {
+        return;
+    };
+    let (displays, _) = crate::platform::sources().unwrap();
+    let display = displays.first().unwrap();
+    let session = Session::start(
+        Config {
+            output: PathBuf::from(&root),
+            gpu_capture: true,
+            fps: 6,
+            resolution: 2,
+            cursor: false,
+            ..Config::default()
+        },
+        Target::Display(display.monitor),
+        None,
+        display.bounds,
+        Arc::new(AudioShared::default()),
+    )
+    .unwrap();
+    assert!(matches!(recording_event(&session), Event::Started));
+    std::fs::write(PathBuf::from(root).join("ready"), b"ready").unwrap();
+    thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+#[ignore]
+fn native_gpu_fragments_survive_process_termination() {
+    use std::os::windows::process::CommandExt;
+    let (root, _, lock, _) = recovery_fixture("gpu-crash");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "recorder::tests::gpu_crash_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("AIRSCREEN_CRASH_TEST", &root)
+        .creation_flags(0x08000000)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !root.join("ready").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "GPU crash worker failed"
+        );
+        if start.elapsed() > Duration::from_secs(45) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("GPU crash worker timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_secs(4));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let work = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("video.mp4").is_file())
+        .expect("GPU path required");
+    let encoder = find_encoder().unwrap();
+    let bytes = std::fs::read(work.join("video.mp4")).unwrap();
+    assert!(bytes.windows(4).any(|window| window == b"moof"));
+    let (session_lock, info) = storage::claim(&work).unwrap();
+    let (path, _) = storage::recover(&work, &encoder, session_lock, info, None).unwrap();
+    let frames = validate_video(&encoder, &path, true).unwrap();
+    assert!(frames >= 144, "Only {frames} frames survived");
+    println!(
+        "Recovered {frames} GPU frames after process termination: {}",
+        path.display()
+    );
+    drop(lock);
+}
+
+#[test]
+fn encoder_backlog_is_bounded_at_144_and_240_fps() {
+    for fps in [144, 240] {
+        assert!(!pipeline::encoder_lag_exceeded(1000, 1000, fps));
+        assert!(!pipeline::encoder_lag_exceeded(
+            1000 + u64::from(fps),
+            1000,
+            fps
+        ));
+        assert!(pipeline::encoder_lag_exceeded(
+            1001 + u64::from(fps),
+            1000,
+            fps
+        ));
+    }
+}
+
+#[test]
+fn watchdog_does_not_accumulate_successful_write_time_after_stop() {
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let watchdog = encoder::Watchdog::new(&child, Arc::new(AtomicBool::new(true))).unwrap();
+    for _ in 0..12 {
+        watchdog.arm(Duration::from_secs(8), true);
+        child.stdin.as_mut().unwrap().write_all(&[0u8; 16]).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        watchdog.disarm();
+    }
+    let status = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(status.is_none());
+}
+
+#[test]
+#[ignore]
+fn native_imported_nvidia_fg_supports_formats_quality_and_fractional_fps() {
+    let encoder = find_encoder().unwrap();
+    let (root, _, lock, _) = recovery_fixture("imported-fg");
+    let source = root.join("Відео 29.97.nut");
+    let result = command(&encoder)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=255x143:rate=30000/1001",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "1.001",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgr0",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let original = std::fs::read(&source).unwrap();
+    let (events, _) = mpsc::channel();
+    let mut sizes = Vec::new();
+    let mut high_fps_source = None;
+    for format in 0..4 {
+        for quality in 0..3 {
+            let output = smoothing::smooth_file(
+                &encoder,
+                &source,
+                &root,
+                format,
+                quality,
+                Arc::default(),
+                &events,
+            )
+            .unwrap();
+            assert_eq!(
+                output.extension().unwrap(),
+                ["mp4", "webm", "avi", "mkv"][format]
+            );
+            assert_eq!(validate_video(&encoder, &output, true).unwrap(), 60);
+            let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&output)
+                .output()
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            let stream = &info["streams"][0];
+            assert_eq!(stream["width"], 256);
+            assert_eq!(stream["height"], 144);
+            let rate = stream["r_frame_rate"]
+                .as_str()
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let rate = rate.0.parse::<f64>().unwrap() / rate.1.parse::<f64>().unwrap();
+            assert!((rate - 60000.0 / 1001.0).abs() < 0.0001, "{stream}");
+            if format == 0 && quality == 0 {
+                high_fps_source = Some(output.clone());
+            }
+            if format == 0 {
+                sizes.push(std::fs::metadata(&output).unwrap().len());
+            }
+            println!(
+                "Imported FG: format={format}, quality={quality}, output={}",
+                output.display()
+            );
+        }
+    }
+    let high_fps_output = smoothing::smooth_file(
+        &encoder,
+        &high_fps_source.unwrap(),
+        &root,
+        2,
+        0,
+        Arc::default(),
+        &events,
+    )
+    .unwrap();
+    assert_eq!(
+        validate_video(&encoder, &high_fps_output, true).unwrap(),
+        120
+    );
+    assert!(
+        sizes[0] > sizes[2],
+        "Quality must affect output size: {sizes:?}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(smoothing::smooth_file(&encoder, &source, &root, 0, 0, cancel, &events).is_err());
+    assert!(
+        !std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".partial."))
+    );
+    drop(lock);
 }
