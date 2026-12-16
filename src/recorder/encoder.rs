@@ -149,6 +149,134 @@ pub fn find_encoder() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+pub(super) fn find_gpu_encoder() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("AIRSCREEN_NVENC") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.extend([
+                parent.join("tools/nvenc/NVEncC64.exe"),
+                parent.join("nvenc/NVEncC64.exe"),
+            ]);
+        }
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/nvenc/NVEncC64.exe"));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+pub(super) fn run_gpu_progress(
+    cmd: &mut Command,
+    cancel: Arc<AtomicBool>,
+    events: &mpsc::Sender<Event>,
+) -> Result<u64, String> {
+    use std::sync::atomic::AtomicU64;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Processing cancelled".into());
+    }
+    let mut child = cmd
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let heartbeat = Arc::new(Mutex::new(Instant::now()));
+    let frames = Arc::new(AtomicU64::new(0));
+    let pulse = heartbeat.clone();
+    let written = frames.clone();
+    let events = events.clone();
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut log = Vec::new();
+        let mut line = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut percent = -1.0f32;
+        while let Ok(count) = stderr.read(&mut buffer) {
+            if count == 0 {
+                break;
+            }
+            log.extend_from_slice(&buffer[..count]);
+            if log.len() > 65536 {
+                log.drain(..log.len() - 65536);
+            }
+            for byte in &buffer[..count] {
+                if *byte == b'\r' || *byte == b'\n' {
+                    let text = String::from_utf8_lossy(&line);
+                    let progress = text.find("%]").and_then(|end| {
+                        text[..end]
+                            .rfind('[')
+                            .and_then(|start| text[start + 1..end].trim().parse::<f32>().ok())
+                    });
+                    if let Some(value) =
+                        progress.filter(|value| value.is_finite() && *value > percent)
+                    {
+                        percent = value;
+                        *pulse.lock().unwrap() = Instant::now();
+                        let _ =
+                            events.send(Event::Progress("Smoothing", Some(value.clamp(0.0, 99.0))));
+                    }
+                    if (progress.is_some() || text.trim_start().starts_with("encoded "))
+                        && let Some(count) = text.find(" frames").and_then(|end| {
+                            text[..end].split_whitespace().last()?.parse::<u64>().ok()
+                        })
+                    {
+                        if count > written.load(Ordering::Relaxed) {
+                            *pulse.lock().unwrap() = Instant::now();
+                        }
+                        written.store(count, Ordering::Release);
+                    }
+                    line.clear();
+                } else {
+                    if line.len() >= 8192 {
+                        line.clear();
+                    }
+                    line.push(*byte);
+                }
+            }
+        }
+        String::from_utf8_lossy(&log).into_owned()
+    });
+    let outcome = loop {
+        if cancel.load(Ordering::Relaxed)
+            || heartbeat.lock().unwrap().elapsed() > Duration::from_secs(120)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(if cancel.load(Ordering::Relaxed) {
+                "Processing cancelled"
+            } else {
+                "GPU processing stopped making progress"
+            }
+            .to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error.to_string());
+            }
+        }
+    };
+    let log = reader.join().map_err(|_| "GPU progress reader stopped")?;
+    if !outcome?.success() {
+        return Err(if log.trim().is_empty() {
+            "GPU processing failed".into()
+        } else {
+            log.trim().to_owned()
+        });
+    }
+    let count = frames.load(Ordering::Acquire);
+    if count == 0 {
+        return Err("GPU encoder produced no frames".into());
+    }
+    Ok(count)
+}
+
 pub(super) fn command(encoder: &Path) -> Command {
     let mut command = Command::new(encoder);
     command.creation_flags(0x08000000);
@@ -750,7 +878,28 @@ pub(super) fn validate_video_with_cancel(
     audio: bool,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<u64, String> {
+    validate_video_inner(encoder, path, audio, cancel, false)
+}
+
+pub(super) fn validate_gpu_video(
+    encoder: &Path,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    validate_video_inner(encoder, path, false, Some(cancel), true)
+}
+
+fn validate_video_inner(
+    encoder: &Path,
+    path: &Path,
+    audio: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    gpu: bool,
+) -> Result<u64, String> {
     let mut cmd = command(encoder);
+    if gpu {
+        cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+    }
     cmd.args(["-xerror", "-i"])
         .arg(path)
         .args(["-map", "0:v:0"]);

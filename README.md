@@ -31,3 +31,13 @@ Open **Settings → NVIDIA FG** to choose any video file supported by FFmpeg, in
 ## Recording overlay
 
 Enable **Settings → General → Recording overlay** for a translucent Start/Stop button at the right edge of the selected display. It stays mostly hidden and slides slightly out on hover and works while AirScreen is minimized. The overlay is excluded from screen recordings.
+
+## GPU Frame Generation pipeline
+
+NVIDIA FG uses NVEncC 9.43 for **NVDEC → CUDA/VRAM → NVIDIA FRUC → NVENC**. Intermediate video frames stay in GPU memory. Output validation also uses GPU decoding. Audio processing and container writing still use the CPU. WebM uses a temporary lossless HEVC bitstream and an additional GPU AV1 export pass for decoder compatibility; the temporary file is removed on completion or cancellation.
+
+Run `setup-encoder.ps1` to install the pinned GPU runtime in `tools/nvenc` with SHA-256 verification. Keep this folder with AirScreen when moving the app. The runtime uses approximately 283 MiB; no CUDA Toolkit installation is needed.
+
+NVDEC support depends on the input codec and GPU. When hardware decoding is unavailable, NVEncC can decode on the CPU while keeping FRUC and video encoding on the GPU. Unsupported dimensions, rotation, output encoders, or a missing runtime use the existing compatibility path. The encoder status identifies the active path. Frame Generation preserves the original frames and adds one intermediate frame between each pair; the GPU pipeline does not append an artificial final duplicate.
+
+Runtime source and options: [NVEnc 9.43](https://github.com/rigaya/NVEnc/releases/tag/9.43), [NVEncC options](https://github.com/rigaya/NVEnc/blob/9.43/NVEncC_Options.en.md). NVIDIA's [Optical Flow SDK license](https://docs.nvidia.com/video-technologies/optical-flow-sdk/license/index.html) and [CUDA license](https://docs.nvidia.com/cuda/eula/index.html) apply to their components.

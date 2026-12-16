@@ -369,7 +369,20 @@ fn webm_smoothing_uses_gpu_av1_with_nvidia_and_preserves_audio() {
             &tx,
         )
         .unwrap();
-        assert_eq!(validate_video(&encoder, &path, true).unwrap(), 60);
+        let reports: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Encoder(name, detail) => Some((name, detail)),
+                _ => None,
+            })
+            .collect();
+        let native = reports
+            .last()
+            .is_some_and(|(_, detail)| detail.contains("FRUC → NVENC"));
+        assert_eq!(
+            validate_video(&encoder, &path, true).unwrap(),
+            if native { 59 } else { 60 }
+        );
         assert_eq!(audio_packets(&path), audio);
         let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
             .args([
@@ -393,28 +406,21 @@ fn webm_smoothing_uses_gpu_av1_with_nvidia_and_preserves_audio() {
         let (start, _) = super::encoder::video_info(&encoder, &path).unwrap();
         let (original_start, _) = super::encoder::video_info(&encoder, &original).unwrap();
         assert!((start - original_start).abs() < 0.002);
-        let reports: Vec<_> = events
-            .try_iter()
-            .filter_map(|event| match event {
-                Event::Encoder(name, detail) => Some((name, detail)),
-                _ => None,
-            })
-            .collect();
         if method == 1 {
             assert!(
                 reports
                     .iter()
-                    .all(|(name, _)| name == "Nvidia Frame Generation")
+                    .all(|(name, _)| name == "Nvidia Frame Generation"
+                        || name == "NVIDIA Frame Generation")
             );
-            assert!(
-                reports
-                    .iter()
-                    .any(|(_, detail)| detail == "Encoding: GPU AV1")
-            );
+            assert!(reports.iter().any(
+                |(_, detail)| detail == "Encoding: GPU AV1" || detail.contains("FRUC → NVENC")
+            ));
         }
         println!(
-            "WebM method={method}: {:?}, 60 frames and unchanged Opus packets: {}",
+            "WebM method={method}: {:?}, {} frames and unchanged Opus packets: {}",
             reports,
+            if native { 59 } else { 60 },
             path.display()
         );
     }
@@ -1419,7 +1425,7 @@ fn watchdog_interrupts_a_blocked_pipe_on_timeout_and_cancel() {
 #[test]
 #[ignore]
 fn native_high_fps_records_a_moving_1080p_window() {
-    for fps in [144, 240] {
+    for fps in [144u32, 240] {
         check_fps(FPS.iter().position(|value| *value == fps).unwrap(), 6);
     }
 }
@@ -1506,7 +1512,7 @@ fn native_gpu_fragments_survive_process_termination() {
 
 #[test]
 fn encoder_backlog_is_bounded_at_144_and_240_fps() {
-    for fps in [144, 240] {
+    for fps in [144u32, 240] {
         assert!(!pipeline::encoder_lag_exceeded(1000, 1000, fps));
         assert!(!pipeline::encoder_lag_exceeded(
             1000 + u64::from(fps),
@@ -1583,7 +1589,7 @@ fn native_imported_nvidia_fg_supports_formats_quality_and_fractional_fps() {
         String::from_utf8_lossy(&result.stderr)
     );
     let original = std::fs::read(&source).unwrap();
-    let (events, _) = mpsc::channel();
+    let (events, received) = mpsc::channel();
     let mut sizes = Vec::new();
     let mut high_fps_source = None;
     for format in 0..4 {
@@ -1641,9 +1647,17 @@ fn native_imported_nvidia_fg_supports_formats_quality_and_fractional_fps() {
         &events,
     )
     .unwrap();
+    let native = received
+        .try_iter()
+        .filter_map(|event| match event {
+            Event::Encoder(_, detail) => Some(detail),
+            _ => None,
+        })
+        .last()
+        .is_some_and(|detail| detail.contains("FRUC → NVENC"));
     assert_eq!(
         validate_video(&encoder, &high_fps_output, true).unwrap(),
-        120
+        if native { 119 } else { 120 }
     );
     assert!(
         sizes[0] > sizes[2],
@@ -1657,6 +1671,293 @@ fn native_imported_nvidia_fg_supports_formats_quality_and_fractional_fps() {
             .unwrap()
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().contains(".partial."))
+    );
+    drop(lock);
+}
+
+#[test]
+#[ignore]
+fn native_gpu_resident_frame_generation_matrix() {
+    let encoder = find_encoder().unwrap();
+    assert!(
+        encoder::find_gpu_encoder().is_some(),
+        "Run setup-encoder.ps1 first"
+    );
+    let (root, _, lock, _) = recovery_fixture("gpu-resident-fg");
+    let source = root.join("Відео 29.97.mp4");
+    let status = command(&encoder)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=30000/1001",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "1.001",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut sizes = Vec::new();
+    for format in 0..4 {
+        for quality in 0..3 {
+            let (events, received) = mpsc::channel();
+            let path = smoothing::smooth_file(
+                &encoder,
+                &source,
+                &root,
+                format,
+                quality,
+                Arc::default(),
+                &events,
+            )
+            .unwrap();
+            let reports: Vec<_> = received
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::Encoder(_, detail) => Some(detail),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reports.last().unwrap(),
+                "NVDEC → CUDA / VRAM → FRUC → NVENC",
+                "{reports:?}"
+            );
+            assert_eq!(
+                encoder::validate_gpu_video(&encoder, &path, Arc::default()).unwrap(),
+                59
+            );
+            let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+                .args(["-v", "error", "-show_streams", "-of", "json"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+            let stream = &info["streams"][0];
+            assert_eq!(stream["width"], 320);
+            assert_eq!(stream["height"], 180);
+            let rate = stream["r_frame_rate"]
+                .as_str()
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let rate = rate.0.parse::<f64>().unwrap() / rate.1.parse::<f64>().unwrap();
+            assert!((rate - 60000.0 / 1001.0).abs() < 0.001, "{stream}");
+            assert!(
+                info["streams"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|stream| stream["codec_type"] == "audio")
+            );
+            if format == 0 {
+                sizes.push(std::fs::metadata(&path).unwrap().len());
+            }
+            println!(
+                "GPU resident: format={format}, quality={quality}, frames=59, path={}",
+                path.display()
+            );
+        }
+    }
+    assert!(sizes[0] > sizes[2], "{sizes:?}");
+    for fps in [144u32, 240] {
+        let source = root.join(format!("source-{fps}.mp4"));
+        assert!(
+            command(&encoder)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=s=1920x1080:r={fps}"),
+                    "-frames:v",
+                    &(fps / 2).to_string(),
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p1",
+                    "-pix_fmt",
+                    "yuv420p"
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (events, received) = mpsc::channel();
+        let started = Instant::now();
+        let path = smoothing::smooth_file(&encoder, &source, &root, 0, 0, Arc::default(), &events)
+            .unwrap();
+        let elapsed = started.elapsed();
+        let reports: Vec<_> = received
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Encoder(_, detail) => Some(detail),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reports.last().unwrap(),
+            "NVDEC → CUDA / VRAM → FRUC → NVENC",
+            "{reports:?}"
+        );
+        assert_eq!(
+            encoder::validate_gpu_video(&encoder, &path, Arc::default()).unwrap(),
+            u64::from(fps - 1)
+        );
+        println!(
+            "1080p {fps} → {} FPS: {} frames in {:.3}s",
+            fps * 2,
+            fps - 1,
+            elapsed.as_secs_f64()
+        );
+    }
+    drop(lock);
+}
+
+#[test]
+fn gpu_process_errors_and_cancellation_are_propagated() {
+    let (events, _) = mpsc::channel();
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::Error.WriteLine('GPU test failure'); exit 7",
+    ]);
+    assert!(
+        encoder::run_gpu_progress(&mut command, Arc::default(), &events)
+            .unwrap_err()
+            .contains("GPU test failure")
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let worker = thread::spawn(move || {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        encoder::run_gpu_progress(&mut command, flag, &events)
+    });
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(worker.join().unwrap().unwrap_err(), "Processing cancelled");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+#[ignore]
+fn native_frame_generation_pipeline_benchmark() {
+    let encoder = find_encoder().unwrap();
+    let native = encoder::find_gpu_encoder().is_some();
+    let (root, _, lock, _) = recovery_fixture(if native {
+        "benchmark-vram"
+    } else {
+        "benchmark-ram"
+    });
+    for fps in [144u32, 240] {
+        let source = root.join(format!("source-{fps}.mp4"));
+        assert!(
+            command(&encoder)
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=s=1920x1080:r={fps}"),
+                    "-frames:v",
+                    &fps.to_string(),
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p1",
+                    "-pix_fmt",
+                    "yuv420p"
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (events, received) = mpsc::channel();
+        let started = Instant::now();
+        let output =
+            smoothing::smooth_file(&encoder, &source, &root, 0, 0, Arc::default(), &events)
+                .unwrap();
+        let elapsed = started.elapsed().as_secs_f64();
+        let detail = received
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Encoder(_, detail) => Some(detail),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(detail.contains("NVDEC →"), native, "{detail}");
+        let frames = if native { fps * 2 - 1 } else { fps * 2 };
+        println!(
+            "FG_BENCH mode={}, input={fps}, output_frames={frames}, seconds={elapsed:.3}, output_fps={:.1}, file={}",
+            if native { "VRAM" } else { "RAM" },
+            f64::from(frames) / elapsed,
+            output.display()
+        );
+    }
+    drop(lock);
+}
+
+#[test]
+#[ignore]
+fn native_gpu_pipeline_supports_software_input_without_downloading_generated_frames() {
+    let encoder = find_encoder().unwrap();
+    assert!(encoder::find_gpu_encoder().is_some());
+    let (root, _, lock, _) = recovery_fixture("software-input-gpu-fg");
+    let source = root.join("source.mkv");
+    assert!(
+        command(&encoder)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=30",
+                "-frames:v",
+                "30",
+                "-c:v",
+                "ffv1"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (events, received) = mpsc::channel();
+    let path =
+        smoothing::smooth_file(&encoder, &source, &root, 0, 0, Arc::default(), &events).unwrap();
+    let detail = received
+        .try_iter()
+        .filter_map(|event| match event {
+            Event::Encoder(_, detail) => Some(detail),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(detail, "CPU decode → CUDA / VRAM → FRUC → NVENC");
+    assert_eq!(
+        encoder::validate_gpu_video(&encoder, &path, Arc::default()).unwrap(),
+        59
     );
     drop(lock);
 }
