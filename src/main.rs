@@ -57,6 +57,28 @@ fn model(values: impl IntoIterator<Item = impl Into<SharedString>>) -> ModelRc<S
     .into()
 }
 
+fn append_diagnostic(ui: &AppWindow, message: &str) {
+    if message.trim().is_empty() {
+        return;
+    }
+    let previous = ui.get_diagnostics();
+    let mut log = format!(
+        "{}{}[{}]\n{}",
+        previous,
+        if previous.is_empty() { "" } else { "\n\n" },
+        chrono::Local::now().format("%H:%M:%S"),
+        message.trim(),
+    );
+    if log.len() > 262144 {
+        let mut start = log.len() - 262144;
+        while !log.is_char_boundary(start) {
+            start += 1;
+        }
+        log.drain(..start);
+    }
+    ui.set_diagnostics(log.into());
+}
+
 impl App {
     fn begin_smoothing(&mut self, ui: &AppWindow) -> Result<(), String> {
         let clip = self
@@ -139,6 +161,11 @@ impl App {
         ui.set_gpu_capture(c.gpu_capture);
         ui.set_recording_log(c.recording_log);
         ui.set_quick_overlay(c.quick_overlay);
+        ui.set_overlay_mode(c.quick_overlay_mode as i32);
+        ui.set_live_logs(c.live_logs);
+        if !c.live_logs && ui.get_settings_tab() == 6 {
+            ui.set_settings_tab(3);
+        }
         ui.set_fg_format(c.fg_format as i32);
         ui.set_fg_quality(c.fg_quality as i32);
         ui.set_interpolation_enabled(c.interpolate);
@@ -429,6 +456,7 @@ impl App {
                     self.stop(ui);
                 }
             }
+            "clear-errors" => ui.set_diagnostics("".into()),
             "pause" => self.pause(ui),
             "refresh-sources" if self.phase == 0 => {
                 self.refresh_sources()?;
@@ -499,6 +527,8 @@ impl App {
                     | "sound-gain"
                     | "priority"
                     | "quick-overlay"
+                    | "overlay-mode"
+                    | "live-logs"
                     | "bind"
                     | "clear-bind"
             )
@@ -516,6 +546,8 @@ impl App {
             "gpu-capture" => self.config.gpu_capture = n != 0,
             "recording-log" => self.config.recording_log = n != 0,
             "quick-overlay" => self.config.quick_overlay = n != 0,
+            "overlay-mode" => self.config.quick_overlay_mode = n.min(2),
+            "live-logs" => self.config.live_logs = n != 0,
             "fg-format" => self.config.fg_format = n.min(3),
             "fg-quality" => self.config.fg_quality = n.min(2),
             "timer" => self.config.timer = n.min(3),
@@ -681,7 +713,7 @@ impl App {
         if self.config.quick_overlay {
             if let Some(display) = self.display().map(|display| display.bounds) {
                 if self.quick_overlay.is_none() {
-                    match platform::QuickOverlay::new(display) {
+                    match platform::QuickOverlay::new(display, self.config.quick_overlay_mode) {
                         Ok(overlay) => self.quick_overlay = Some(overlay),
                         Err(error) => {
                             self.config.quick_overlay = false;
@@ -690,11 +722,9 @@ impl App {
                         }
                     }
                 }
-                if self
-                    .quick_overlay
-                    .as_mut()
-                    .is_some_and(|overlay| overlay.update(display, self.phase))
-                {
+                if self.quick_overlay.as_mut().is_some_and(|overlay| {
+                    overlay.update(display, self.phase, self.config.quick_overlay_mode)
+                }) {
                     if let Err(error) = self.action("record", ui) {
                         ui.set_error(error.into());
                     }
@@ -761,6 +791,7 @@ impl App {
                     ui.set_encoder_name(name.into());
                     ui.set_encoder_info(detail.into());
                 }
+                recorder::Event::Diagnostic(message) => append_diagnostic(ui, &message),
                 recorder::Event::Progress(stage, progress) => {
                     if self.phase == 5
                         && self
@@ -910,6 +941,12 @@ impl App {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    let weak = ui.as_weak();
+    ui.on_error_raised(move |message| {
+        if let Some(ui) = weak.upgrade() {
+            append_diagnostic(&ui, &message);
+        }
+    });
     ui.global::<swag_ui::SwagTheme>()
         .set_accent(slint::Color::from_rgb_u8(0, 216, 120));
     ui.global::<swag_ui::SwagTheme>().set_control_height(40.0);
@@ -1142,6 +1179,15 @@ mod tests {
             save_at: None,
         };
         app.sync(&ui);
+        assert!(!ui.get_live_logs());
+        app.change("live-logs", 1, &ui).unwrap();
+        assert!(ui.get_live_logs());
+        ui.set_settings_tab(6);
+        app.change("live-logs", 0, &ui).unwrap();
+        assert_eq!(ui.get_settings_tab(), 3);
+        app.change("overlay-mode", 2, &ui).unwrap();
+        assert_eq!(ui.get_overlay_mode(), 2);
+        assert_eq!(app.config.quick_overlay_mode, 2);
         let balanced_estimate = ui.get_size_estimate();
         app.change("compression", 2, &ui).unwrap();
         assert!(ui.get_auto_bitrate());

@@ -280,10 +280,14 @@ fn process_video(
         } else {
             "6.3"
         };
-        let mut gpu_fallback = None;
+        let mut gpu_fallback = false;
         let native = if method == 1 && !rotated && even_input {
             let result = find_gpu_encoder()
-                .ok_or_else(|| "NVEncC is unavailable; run setup-encoder.ps1".to_owned())
+                .ok_or_else(|| {
+                    let error = "NVEncC is unavailable; run setup-encoder.ps1".to_owned();
+                    let _ = events.send(Event::Diagnostic(error.clone()));
+                    error
+                })
                 .and_then(|backend| {
                     let codec = if extension == "webm" { "hevc" } else { "h264" };
                     let mut last_error = String::new();
@@ -325,48 +329,26 @@ fn process_video(
                                 "--log-opt",
                                 "color=off",
                                 "--output-format",
-                                if extension == "webm" {
-                                    "raw"
-                                } else if extension == "mkv" {
-                                    "matroska"
-                                } else {
-                                    extension
-                                },
+                                if extension == "webm" { "raw" } else { "mp4" },
                             ]);
 
-                        let stage = partial.with_extension("gpu.hevc");
+                        let stage = partial.with_extension(if extension == "webm" {
+                            "gpu.hevc"
+                        } else {
+                            "gpu.mp4"
+                        });
                         if extension == "webm" {
                             cmd.arg("--lossless");
-                        } else if imported {
-                            cmd.args([
-                                "--audio-codec",
-                                match extension {
-                                    "webm" => "libopus",
-                                    "avi" => "libmp3lame",
-                                    _ => "aac",
-                                },
-                                "--audio-bitrate",
-                                "192",
-                            ]);
-                        } else {
-                            cmd.arg("--audio-copy");
-                        }
-                        if extension == "mp4" {
-                            cmd.args(["--mux-option", "movflags:faststart"]);
                         }
                         let result = (|| {
                             let count = run_gpu_progress(
-                                cmd.arg("-o").arg(if extension == "webm" {
-                                    &stage
-                                } else {
-                                    &partial
-                                }),
+                                cmd.arg("-o").arg(&stage),
                                 cancel.clone(),
                                 events,
                             )?;
+                            let _ = events.send(Event::Progress("Smoothing", None));
+                            let mut export = command(encoder);
                             if extension == "webm" {
-                                let _ = events.send(Event::Progress("Smoothing", None));
-                                let mut export = command(encoder);
                                 export
                                     .args([
                                         "-hwaccel",
@@ -411,46 +393,88 @@ fn process_video(
                                                 .ok_or("Unsupported frame rate")?
                                         ),
                                     ]);
-                                if imported {
-                                    export.args(["-b:a", "192k"]);
+                            } else {
+                                export
+                                    .args(["-itsoffset", &format!("{offset:.12}"), "-i"])
+                                    .arg(&stage)
+                                    .arg("-i")
+                                    .arg(&clip.path)
+                                    .args([
+                                        "-map",
+                                        "0:v:0",
+                                        "-map",
+                                        "1:a?",
+                                        "-c:v",
+                                        "copy",
+                                        "-c:a",
+                                        if imported {
+                                            if extension == "avi" {
+                                                "libmp3lame"
+                                            } else {
+                                                "aac"
+                                            }
+                                        } else {
+                                            "copy"
+                                        },
+                                    ]);
+                                if extension == "mp4" {
+                                    export.args([
+                                        "-movflags",
+                                        "+faststart",
+                                        "-video_track_timescale",
+                                        &target
+                                            .checked_mul(1000)
+                                            .ok_or("Unsupported frame rate")?
+                                            .to_string(),
+                                    ]);
                                 }
-                                let exported = run_progress(
-                                    export.arg(&partial),
-                                    None,
-                                    Some(cancel.clone()),
-                                    None,
-                                    None,
-                                )?;
-                                if exported != count {
-                                    return Err("GPU AV1 export did not preserve all frames".into());
-                                }
+                            }
+                            if imported {
+                                export.args(["-b:a", "192k"]);
+                            }
+                            let exported = run_progress(
+                                export.arg(&partial),
+                                None,
+                                Some(cancel.clone()),
+                                None,
+                                None,
+                            )?;
+                            if exported != count {
+                                return Err("GPU export did not preserve all frames".into());
                             }
                             Ok(count)
                         })();
-                        if extension == "webm" {
-                            let _ = std::fs::remove_file(&stage);
-                        }
+                        let _ = std::fs::remove_file(&stage);
                         match result {
                             Ok(count) => return Ok(count),
-                            Err(error) => last_error = error,
+                            Err(error) => {
+                                if !cancel.load(Ordering::Relaxed) {
+                                    let _ = events
+                                        .send(Event::Diagnostic(format!("{detail}\n{error}")));
+                                }
+                                last_error = error;
+                            }
                         }
                     }
                     Err(last_error)
                 });
             match result {
                 Ok(count) => Some(count),
-                Err(error) => {
+                Err(_) => {
                     if cancel.load(Ordering::Relaxed) {
                         return Err("Processing cancelled".into());
                     }
-                    gpu_fallback = Some(error);
+                    gpu_fallback = true;
                     None
                 }
             }
         } else {
             if method == 1 {
-                gpu_fallback =
-                    Some("Input dimensions or rotation require compatibility mode".into());
+                gpu_fallback = true;
+                let _ = events.send(Event::Diagnostic(format!(
+                    "Compatibility mode: {}x{}, rotated: {rotated}",
+                    size.0, size.1
+                )));
             }
             None
         };
@@ -682,17 +706,10 @@ fn process_video(
                     &timebase.to_string(),
                 ]);
             }
-            if let Some(error) = gpu_fallback {
-                let reason: String = error
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("GPU path unavailable")
-                    .chars()
-                    .take(240)
-                    .collect();
+            if gpu_fallback {
                 let _ = events.send(Event::Encoder(
                     "NVIDIA Frame Generation".into(),
-                    format!("Compatibility mode: {reason}"),
+                    "Compatibility mode".into(),
                 ));
             }
             run_progress(

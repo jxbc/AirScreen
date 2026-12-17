@@ -778,11 +778,12 @@ pub struct QuickOverlay {
     state: Box<QuickOverlayState>,
     x: f64,
     hovered: bool,
+    mode: usize,
     bounds: Option<(i32, i32, i32, i32)>,
 }
 
 impl QuickOverlay {
-    pub fn new(display: Region) -> Result<Self, String> {
+    pub fn new(display: Region, mode: usize) -> Result<Self, String> {
         unsafe {
             let class = wide("AirScreenQuickRecord");
             let instance = GetModuleHandleW(std::ptr::null());
@@ -828,21 +829,22 @@ impl QuickOverlay {
                 state,
                 x: f64::from(x),
                 hovered: false,
+                mode,
                 bounds: None,
             };
-            overlay.update(display, 0);
+            overlay.update(display, 0, mode);
             ShowWindow(handle, SW_SHOWNOACTIVATE);
             Ok(overlay)
         }
     }
 
-    pub fn update(&mut self, display: Region, phase: i32) -> bool {
+    pub fn update(&mut self, display: Region, phase: i32, mode: usize) -> bool {
         unsafe {
             let scale =
                 f64::from(windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.handle).max(96))
                     / 96.0;
-            let width = (72.0 * scale).round() as i32;
-            let height = (64.0 * scale).round() as i32;
+            let (width, height, _) =
+                quick_overlay_layout(display.height, scale, phase, false, mode);
             let edge = display.x + display.width as i32;
             let y = display.y + (display.height as i32 - height) / 2;
             let mut cursor = POINT::default();
@@ -852,15 +854,10 @@ impl QuickOverlay {
                 && cursor.x < edge
                 && cursor.y >= y
                 && cursor.y < y + height;
-            let center = f64::from(width) / 2.0;
-            let icon_radius = f64::from(height) / 2.0 * if phase == 0 { 0.52 } else { 0.45 };
-            let visible = if hovered {
-                center
-            } else {
-                center - icon_radius + 2.0 * scale
-            };
+            let (_, _, visible) = quick_overlay_layout(display.height, scale, phase, hovered, mode);
             let target = f64::from(edge) - visible;
-            if self.bounds.is_none() {
+            let mode_changed = self.mode != mode;
+            if self.bounds.is_none() || mode_changed {
                 self.x = target;
             } else {
                 self.x += (target - self.x) * 0.35;
@@ -886,9 +883,11 @@ impl QuickOverlay {
                 );
                 self.bounds = Some((x, y, width, height));
             }
-            if size_changed || self.state.phase != phase || self.hovered != hovered {
+            if size_changed || self.state.phase != phase || self.hovered != hovered || mode_changed
+            {
                 self.state.phase = phase;
                 self.hovered = hovered;
+                self.mode = mode;
                 let screen = GetDC(std::ptr::null_mut());
                 let dc = CreateCompatibleDC(screen);
                 let info = BITMAPINFO {
@@ -914,7 +913,7 @@ impl QuickOverlay {
                 );
                 if !bitmap.is_null() && !bits.is_null() && !dc.is_null() {
                     let pixels =
-                        quick_overlay_pixels(width as usize, height as usize, phase, hovered);
+                        quick_overlay_pixels(width as usize, height as usize, phase, hovered, mode);
                     std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
                     let old = SelectObject(dc, bitmap as _);
                     let position = POINT { x, y };
@@ -990,14 +989,59 @@ unsafe extern "system" fn quick_overlay_proc(h: HWND, msg: u32, wp: usize, lp: i
     }
 }
 
-fn quick_overlay_pixels(width: usize, height: usize, phase: i32, hovered: bool) -> Vec<u8> {
+fn quick_overlay_layout(
+    screen_height: u32,
+    scale: f64,
+    phase: i32,
+    hovered: bool,
+    mode: usize,
+) -> (i32, i32, f64) {
+    let width = (72.0 * scale).round() as i32;
+    let compact_height = (64.0 * scale).round() as i32;
+    let height = match mode {
+        1 => (72.0 * scale).round() as i32,
+        2 => (f64::from(screen_height) * 0.7).round().max(1.0) as i32,
+        _ => compact_height,
+    };
+    let center = f64::from(width) / 2.0;
+    let icon_radius = f64::from(compact_height) / 2.0 * if phase == 0 { 0.52 } else { 0.45 };
+    let visible = if mode == 2 && !hovered {
+        2.0
+    } else {
+        let visible = if hovered {
+            center
+        } else {
+            center - icon_radius + 2.0 * scale
+        };
+        visible - if mode == 1 { 2.0 * scale } else { 0.0 }
+    };
+    (width, height, visible)
+}
+
+fn quick_overlay_pixels(
+    width: usize,
+    height: usize,
+    phase: i32,
+    hovered: bool,
+    mode: usize,
+) -> Vec<u8> {
     let mut pixels = vec![0u8; width * height * 4];
     let half_width = width as f64 / 2.0;
     let half_height = height as f64 / 2.0;
     let radius = half_width.min(half_height);
-    let icon_radius = half_height * if phase == 0 { 0.52 } else { 0.45 };
-    let icon_corner = half_height * 0.18;
-    let background_alpha = if hovered { 0.94 } else { 0.82 };
+    let control_height = if mode == 0 {
+        half_height
+    } else {
+        half_width * 64.0 / 72.0
+    };
+    let icon_radius = control_height * if phase == 0 { 0.52 } else { 0.45 };
+    let icon_corner = control_height * 0.18;
+    let background_alpha = if hovered && mode != 2 { 0.94 } else { 0.82 };
+    let opacity = match mode {
+        1 => 0.8,
+        2 => 0.65,
+        _ => 1.0,
+    };
     let foreground = if phase >= 4 {
         [138.0, 138.0, 138.0]
     } else {
@@ -1011,22 +1055,29 @@ fn quick_overlay_pixels(width: usize, height: usize, phase: i32, hovered: bool) 
             let qy = dy - (half_height - radius);
             let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
             let background = (0.5 - distance).clamp(0.0, 1.0) * background_alpha;
-            let icon_distance = if phase == 0 {
+            let icon_distance = if phase == 0 && mode != 2 {
                 dx.hypot(dy) - icon_radius
             } else {
-                let ix = dx - (icon_radius - icon_corner);
-                let iy = dy - (icon_radius - icon_corner);
-                ix.max(0.0).hypot(iy.max(0.0)) + ix.max(iy).min(0.0) - icon_corner
+                let corner = if phase == 0 { icon_radius } else { icon_corner };
+                let icon_height = if mode == 2 {
+                    (half_height - (half_width - icon_radius)).max(icon_radius)
+                } else {
+                    icon_radius
+                };
+                let ix = dx - (icon_radius - corner);
+                let iy = dy - (icon_height - corner);
+                ix.max(0.0).hypot(iy.max(0.0)) + ix.max(iy).min(0.0) - corner
             };
             let icon = (0.5 - icon_distance).clamp(0.0, 1.0);
             let alpha = icon + background * (1.0 - icon);
             let at = (y * width + x) * 4;
             for channel in 0..3 {
-                pixels[at + channel] = (icon * foreground[channel]
+                pixels[at + channel] = ((icon * foreground[channel]
                     + (1.0 - icon) * background * [37.0, 28.0, 23.0][channel])
+                    * opacity)
                     .round() as u8;
             }
-            pixels[at + 3] = (alpha * 255.0).round() as u8;
+            pixels[at + 3] = (alpha * opacity * 255.0).round() as u8;
         }
     }
     pixels
@@ -1037,12 +1088,47 @@ mod quick_overlay_tests {
     use super::*;
 
     #[test]
+    fn overlay_modes_keep_the_edge_targets_and_opacity() {
+        for scale in [1.0, 1.5, 2.0] {
+            for phase in [0, 2, 4] {
+                for hovered in [false, true] {
+                    let compact = quick_overlay_layout(1440, scale, phase, hovered, 0);
+                    let invisible = quick_overlay_layout(1440, scale, phase, hovered, 1);
+                    let convenient = quick_overlay_layout(1440, scale, phase, hovered, 2);
+                    assert_eq!(invisible.0, compact.0);
+                    assert!(invisible.1 > compact.1);
+                    assert!((compact.2 - invisible.2 - 2.0 * scale).abs() < 0.001);
+                    assert_eq!(convenient.1, 1008);
+                    assert_eq!(
+                        convenient.2,
+                        if hovered {
+                            f64::from(convenient.0) / 2.0
+                        } else {
+                            2.0
+                        }
+                    );
+                }
+            }
+        }
+        for phase in [0, 2, 4] {
+            let invisible = quick_overlay_pixels(72, 72, phase, true, 1);
+            assert_eq!(invisible[(36 * 72 + 36) * 4 + 3], 204);
+            let convenient = quick_overlay_pixels(72, 1008, phase, false, 2);
+            assert_eq!(convenient, quick_overlay_pixels(72, 1008, phase, true, 2));
+            for y in [100, 504, 900] {
+                assert_eq!(convenient[(y * 72 + 36) * 4 + 3], 166);
+            }
+            assert!(convenient.chunks_exact(4).all(|pixel| pixel[3] <= 166));
+        }
+    }
+
+    #[test]
     fn overlay_has_smooth_capsule_edges_and_a_large_centered_control() {
         let directory =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/previews");
         std::fs::create_dir_all(&directory).unwrap();
         for (name, phase) in [("overlay-ready", 0), ("overlay-stop", 2)] {
-            let pixels = quick_overlay_pixels(72, 64, phase, true);
+            let pixels = quick_overlay_pixels(72, 64, phase, true, 0);
             assert_eq!(pixels[3], 0);
             assert_eq!(pixels[(32 * 72 + 36) * 4 + 3], 255);
             assert!(

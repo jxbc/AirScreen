@@ -25,6 +25,7 @@ fn recording_event(session: &Session) -> Event {
             .unwrap();
         match event {
             Event::Encoder(name, detail) => println!("Encoder: {name}. {detail}"),
+            Event::Diagnostic(message) => println!("Diagnostic: {message}"),
             Event::Progress(_, _) | Event::Original(_, _) => {}
             event => return event,
         }
@@ -1709,6 +1710,7 @@ fn native_gpu_resident_frame_generation_matrix() {
         .unwrap();
     assert!(status.success());
     let mut sizes = Vec::new();
+    let mut reprocess_source = None;
     for format in 0..4 {
         for quality in 0..3 {
             let (events, received) = mpsc::channel();
@@ -1764,6 +1766,9 @@ fn native_gpu_resident_frame_generation_matrix() {
             );
             if format == 0 {
                 sizes.push(std::fs::metadata(&path).unwrap().len());
+                if quality == 0 {
+                    reprocess_source = Some(path.clone());
+                }
             }
             println!(
                 "GPU resident: format={format}, quality={quality}, frames=59, path={}",
@@ -1772,6 +1777,54 @@ fn native_gpu_resident_frame_generation_matrix() {
         }
     }
     assert!(sizes[0] > sizes[2], "{sizes:?}");
+    let (events, received) = mpsc::channel();
+    let path = smoothing::smooth_file(
+        &encoder,
+        &reprocess_source.unwrap(),
+        &root,
+        0,
+        0,
+        Arc::default(),
+        &events,
+    )
+    .unwrap();
+    let reports: Vec<_> = received.try_iter().collect();
+    assert!(reports.iter().any(|event| matches!(
+        event, Event::Encoder(_, detail) if detail == "NVDEC → CUDA / VRAM → FRUC → NVENC"
+    )));
+    assert!(!reports.iter().any(|event| matches!(
+        event, Event::Encoder(_, detail) if detail == "Compatibility mode"
+    )));
+    let probe = Command::new(encoder.with_file_name("ffprobe.exe"))
+        .args([
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_entries",
+            "stream=codec_type,nb_read_frames",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = info["streams"].as_array().unwrap();
+    assert!(
+        streams
+            .iter()
+            .any(|stream| { stream["codec_type"] == "video" && stream["nb_read_frames"] == "117" })
+    );
+    assert!(streams.iter().any(|stream| {
+        stream["codec_type"] == "audio"
+            && stream["nb_read_frames"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+    }));
     for fps in [144u32, 240] {
         let source = root.join(format!("source-{fps}.mp4"));
         assert!(

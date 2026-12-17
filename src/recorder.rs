@@ -35,6 +35,7 @@ pub enum Event {
     Finished(PathBuf),
     Recovered(PathBuf, bool),
     Encoder(String, String),
+    Diagnostic(String),
     Progress(&'static str, Option<f32>),
     Original(Clip, bool),
     Smoothed(PathBuf),

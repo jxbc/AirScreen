@@ -1,5 +1,5 @@
 import { SwagTheme, SwagButton, SwagSelect, SwagSlider, SwagInput, SwagNumberInput, SwagTabs, switcher, SwagCheckBox, SwagChip, SwagProgress, SwagTooltip, MynaIcons } from "@swagui";
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, TextEdit } from "std-widgets.slint";
 
 component IconButton inherits SwagButton {
     size: small; compact: true; kind: ghost; icon-size: 19px; api-help: false;
@@ -100,6 +100,7 @@ export component AppWindow inherits Window {
     in property <string> status: "Ready";
     out property <bool> status-shown: true;
     in property <string> error;
+    in property <string> diagnostics;
     in property <string> last-file;
     in property <int> recovery-count;
     in property <[string]> encoder-options;
@@ -116,6 +117,8 @@ export component AppWindow inherits Window {
     in-out property <bool> gpu-capture;
     in-out property <bool> recording-log;
     in-out property <bool> quick-overlay;
+    in-out property <int> overlay-mode;
+    in-out property <bool> live-logs;
     in-out property <int> fg-format;
     in-out property <int> fg-quality;
     in property <string> fg-file;
@@ -164,12 +167,13 @@ export component AppWindow inherits Window {
     callback action(string);
     callback change(string, int);
     callback text-change(string, string);
+    callback error-raised(string);
     callback keyboard-input(string, int, bool) -> bool;
     callback minimize;
     callback request-close;
 
     changed status => { root.status-shown = true; }
-    changed error => { if root.error != "" { root.status-shown = true; } }
+    changed error => { if root.error != "" { root.status-shown = true; root.error-raised(root.error); } }
     Timer { running: root.status == "Saved" && root.error == "" && root.status-shown; interval: 5s; triggered => { root.status-shown = false; } }
     changed binding-action => { if root.binding-action >= 0 { input-scope.focus(); } }
 
@@ -256,7 +260,7 @@ export component AppWindow inherits Window {
     }
     HorizontalLayout {
         x: 22px; y: 122px; width: root.width - 42px; height: 28px; spacing: 4px;
-        Label { text: root.error != "" ? root.error : root.source-label + (root.source-detail != "" ? "   " + root.source-detail : ""); color: root.error != "" ? #f29690 : #858894; overflow: elide; horizontal-stretch: 1; font-size: 11px; }
+        Label { text: root.error != "" ? "Error" : root.source-label + (root.source-detail != "" ? "   " + root.source-detail : ""); color: root.error != "" ? #f29690 : #858894; overflow: elide; horizontal-stretch: 1; font-size: 11px; }
         if root.encoder-name != "" && root.recovery-count == 0: Label { text: root.encoder-name; font-size: 11px; }
         if root.recovery-count == 0: Label { text: root.size-estimate; font-size: 11px; }
         if root.recovery-count > 0: Label { text: root.recovery-count == 1 ? "Unfinished recording" : root.recovery-count + " unfinished recordings"; font-size: 11px; }
@@ -313,7 +317,7 @@ export component AppWindow inherits Window {
             }
             if root.panel == "settings": VerticalLayout {
                 spacing: 18px; alignment: start;
-                SwagTabs { tabs: ["Video", "Audio", "Shortcuts", "General", "Performance", "NVIDIA FG"]; current-index <=> root.settings-tab; liquid: true; animated: true; api-help: false; }
+                SwagTabs { tabs: root.live-logs ? ["Video", "Audio", "Shortcuts", "General", "Performance", "NVIDIA FG", "Errors"] : ["Video", "Audio", "Shortcuts", "General", "Performance", "NVIDIA FG"]; current-index <=> root.settings-tab; liquid: true; animated: true; api-help: false; }
                 Rectangle {
                     height: 330px;
                     private property <int> active-tab: root.settings-tab;
@@ -328,6 +332,7 @@ export component AppWindow inherits Window {
                     }
                     settings-scroll := ScrollView {
                         width: parent.width; height: parent.height;
+                        visible: root.settings-tab != 6;
                         horizontal-scrollbar-policy: always-off;
                         vertical-scrollbar-policy: as-needed;
                         VerticalLayout {
@@ -369,8 +374,14 @@ export component AppWindow inherits Window {
                             }
                             if root.settings-tab == 3: VerticalLayout {
                                 spacing: 12px;
-                                SectionRow { label: "Recording overlay"; switcher { checked <=> root.quick-overlay; scale: 0.75; api-help: false; accessible-label: "Recording overlay"; toggled(value) => { root.change("quick-overlay", value ? 1 : 0); } } }
+                                SectionRow {
+                                    label: "Recording overlay";
+                                    help: "An overlay button for quick recording on top of all apps. It is centered on the right edge of the screen and may be hard to notice in some modes.";
+                                    switcher { checked <=> root.quick-overlay; scale: 0.75; api-help: false; accessible-label: "Recording overlay"; toggled(value) => { root.change("quick-overlay", value ? 1 : 0); } }
+                                    if root.quick-overlay: SwagSelect { width: 190px; options: ["Compact", "Invisible", "Convenient"]; current-index <=> root.overlay-mode; selected(i) => { root.change("overlay-mode", i); } }
+                                }
                                 SectionRow { label: "Recording log"; switcher { checked <=> root.recording-log; scale: 0.75; enabled: !root.locked; api-help: false; accessible-label: "Recording log"; toggled(value) => { root.change("recording-log", value ? 1 : 0); } } }
+                                SectionRow { label: "Live logs"; switcher { checked <=> root.live-logs; scale: 0.75; api-help: false; accessible-label: "Live logs"; toggled(value) => { root.change("live-logs", value ? 1 : 0); } } }
                                 SectionRow { label: "Language"; SwagSelect { options: ["English"]; current-index: 0; } }
                                 SectionRow { label: "Save to"; Label { text: root.output-folder; overflow: elide; horizontal-stretch: 1; } TextButton { text: "Browse"; size: small; kind: soft; clicked => { root.action("choose-folder"); } } }
                             }
@@ -396,6 +407,24 @@ export component AppWindow inherits Window {
                         width: parent.width - 28px; height: 32px;
                         background: @linear-gradient(0deg, #131419, #13141900);
                         opacity: clamp((settings-scroll.content-height + settings-scroll.content-y - settings-scroll.visible-height) / 32px, 0, 1);
+                        visible: root.settings-tab != 6;
+                    }
+                    if root.settings-tab == 6 && root.live-logs: VerticalLayout {
+                        width: parent.width; height: parent.height;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: end;
+                            TextButton { text: "Clear"; size: small; kind: ghost; enabled: root.diagnostics != ""; clicked => { root.action("clear-errors"); } }
+                        }
+                        TextEdit {
+                            text: root.diagnostics;
+                            read-only: true;
+                            wrap: word-wrap;
+                            font-family: "Consolas";
+                            font-size: 12px;
+                            placeholder-text: "No errors";
+                            accessible-label: "Errors";
+                        }
                     }
                 }
             }

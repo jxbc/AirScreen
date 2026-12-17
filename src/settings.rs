@@ -72,6 +72,8 @@ pub struct Config {
     pub gpu_capture: bool,
     pub recording_log: bool,
     pub quick_overlay: bool,
+    pub quick_overlay_mode: usize,
+    pub live_logs: bool,
     pub fg_format: usize,
     pub fg_quality: usize,
     pub interpolate: bool,
@@ -111,6 +113,8 @@ impl Default for Config {
             gpu_capture: false,
             recording_log: true,
             quick_overlay: false,
+            quick_overlay_mode: 0,
+            live_logs: false,
             fg_format: 0,
             fg_quality: 0,
             interpolate: false,
@@ -185,6 +189,7 @@ impl Config {
         value.format = value.format.min(3);
         value.fg_format = value.fg_format.min(3);
         value.fg_quality = value.fg_quality.min(2);
+        value.quick_overlay_mode = value.quick_overlay_mode.min(2);
         value.encoder = value.encoder.min(ENCODERS.len() - 1);
         value.smoothing_method = value.smoothing_method.min(1);
         value.frame_generation_quality = value.frame_generation_quality.min(1);
